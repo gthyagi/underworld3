@@ -33,3 +33,21 @@ def test_physical_area_arcs_and_moments(order, rotation):
     assert radial_moment == pytest.approx(2*np.pi*(2.1**10-1.1**10)/10, rel=2e-9)
     assert length == pytest.approx(3*np.pi, abs=2e-12)
     assert abs(harmonic) < 2e-9
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_fitted_circle_has_one_owner_across_shared_chord(reverse):
+    # Saved adjacent cells at the r=2 sheet. Both chord endpoints are on the
+    # circle, and only the triangle outside the chord contains a finite arc.
+    a = [-1.999451734845988, -0.04682691556537762]
+    b = [-1.9992537625197955, -0.05462959866633618]
+    inside = [-1.992319995446959, -0.0498536953897796]
+    outside = [-2.0059941650847186, -0.051621468176249054]
+    triangles = [np.array([a, b, inside]), np.array([b, a, outside])]
+    if reverse:
+        triangles = [triangle[::-1] for triangle in triangles]
+    _, interior_weights = circle_rule(triangles[0], 2., 8)
+    _, exterior_weights = circle_rule(triangles[1], 2., 8)
+    assert not len(interior_weights)
+    expected = 2*np.arctan2(a[0]*b[1]-a[1]*b[0], np.dot(a, b))
+    assert exterior_weights.sum() == pytest.approx(expected, abs=3e-15, rel=0.)

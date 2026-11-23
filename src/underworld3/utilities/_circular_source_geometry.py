@@ -68,16 +68,67 @@ def ray_intervals(vertices: np.ndarray, theta: np.ndarray) -> tuple[np.ndarray, 
     return lower, upper
 
 
+def _left_circle_interval(a, b, radius):
+    """Return the cyclic angular interval on the left of a canonical edge."""
+    tangent = b-a
+    tangent /= np.linalg.norm(tangent)
+    normal = np.array([-tangent[1], tangent[0]])
+    distance = a @ normal
+    endpoints = np.stack((a, b))
+    snap = abs(np.hypot(endpoints[:, 0], endpoints[:, 1])-radius) <= 8*np.finfo(float).eps*radius
+    if snap.all():
+        # For fitted chords the two input vertices are the shared roots.
+        crossings = endpoints[::-1]
+    elif abs(distance) >= radius:
+        return 0., 2*np.pi if distance < 0. else 0.
+    else:
+        along = np.sqrt((radius-distance)*(radius+distance))
+        crossings = distance*normal + np.array([along, -along])[:, None]*tangent
+        if snap.any():
+            endpoint, = endpoints[snap]
+            crossings[int(endpoint @ tangent < 0.)] = endpoint
+    start, stop = np.mod(np.arctan2(crossings[:, 1], crossings[:, 0]), 2*np.pi)
+    if start == stop:
+        return 0., 2*np.pi if distance < 0. else 0.
+    return start, stop
+
+
+def circle_panels(vertices: np.ndarray, radius: float) -> tuple[np.ndarray, np.ndarray]:
+    """Return arcs owned by one triangle using complementary edge intervals.
+
+    Neighbours use the same edge orientation and angles, with opposite
+    half-planes. An arc ending at a cut belongs on one side only. This
+    avoids a radial tolerance accepting the same thin arc in both cells.
+    """
+    lo, hi = radial_bounds(vertices)
+    tolerance = 8*np.finfo(float).eps*radius
+    if radius < lo-tolerance or radius > hi+tolerance:
+        return np.empty(0), np.empty(0)
+    intervals, left_of_edge = [], []
+    for i in range(3):
+        a, b, c = vertices[[i, (i+1)%3, (i+2)%3]]
+        if tuple(a) > tuple(b):
+            a, b = b, a
+        intervals.append(_left_circle_interval(a, b, radius))
+        d, e = b-a, c-a
+        left_of_edge.append(d[0]*e[1] > d[1]*e[0])
+    cuts = np.unique(np.r_[np.linspace(0., 2*np.pi, 33), np.ravel(intervals)])
+    left, right = cuts[:-1], cuts[1:]
+    keep = np.ones(len(left), dtype=bool)
+    for (start, stop), owns_left in zip(intervals, left_of_edge, strict=True):
+        if start <= stop:
+            in_left = (left >= start) & (left < stop)
+        else:
+            in_left = (left >= start) | (left < stop)
+        keep &= in_left == owns_left
+    return left[keep], right[keep]
+
+
 def circle_rule(vertices: np.ndarray, radius: float, order: int) -> tuple[np.ndarray, np.ndarray]:
     """Integrate only the arcs lying inside this triangle, with ds=R*dtheta."""
-    lo, hi = radial_bounds(vertices)
-    if radius < lo-1e-13 or radius > hi+1e-13:
+    left, right = circle_panels(vertices, radius)
+    if not len(left):
         return np.empty((0, 2)), np.empty(0)
-    cuts = angular_panels(vertices, (radius,))
-    left, right = cuts[:-1], cuts[1:]
-    lower, upper = ray_intervals(vertices, (left+right)/2)
-    keep = (lower <= radius+1e-13) & (radius <= upper+1e-13)
-    left, right = left[keep], right[keep]
     x, w = _gauss(order)
     theta = ((left+right)[:, None]+(right-left)[:, None]*x)/2
     points = radius*np.stack((np.cos(theta), np.sin(theta)), axis=-1)
