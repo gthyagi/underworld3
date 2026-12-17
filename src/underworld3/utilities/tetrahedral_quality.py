@@ -49,7 +49,19 @@ def _interior_point(x, shell, opposite):
     return None
 
 
-def _subdivide_ribbon(x, cells, threshold):
+def _ribbon_floors(q, original, threshold):
+    """Bin candidates at each old substandard quality for cumulative limits."""
+    from scipy.sparse import coo_matrix
+
+    floors = np.unique(q[original & (q < threshold)])
+    bins = np.searchsorted(floors, q, side="right")
+    ids = np.flatnonzero(bins < len(floors))
+    rows = coo_matrix((np.ones(len(ids)), (bins[ids], ids)),
+                      shape=(len(floors), len(q))).tocsc()
+    return rows, rows @ original
+
+
+def _subdivide_ribbon(x, cells, threshold, *, interior=()):
     """Choose tetrahedra jointly across neighbouring prisms with a fixed skin.
 
     Each column of the incidence matrix is the signed boundary of a
@@ -71,6 +83,9 @@ def _subdivide_ribbon(x, cells, threshold):
             neighbours[face].append(i)
     # Two face crossings include the opposite corners of adjacent prisms.
     vertices = [set(row) for row in cells.tolist()]
+    interior = tuple(interior)
+    for host, vertex in interior:
+        vertices[host].add(vertex)
     for _ in range(2):
         expanded = [row.copy() for row in vertices]
         for pair in neighbours.values():
@@ -100,12 +115,32 @@ def _subdivide_ribbon(x, cells, threshold):
     # smaller quality deficit, then fewer changes to the original fill.
     deficit = np.maximum(0, 1 - q / threshold)
     cost = (q < threshold) + (deficit**2 + (~original) / len(q)) / (len(q) + 1)
-    result = milp(cost, integrality=1, bounds=Bounds(0, 1),
-                  constraints=LinearConstraint(incidence, skin, skin),
+    # With added vertices the optimiser could trade several marginal
+    # failures for a few much worse slivers. Bound the count below every
+    # original failing quality. A nonnegative slack carries spare capacity
+    # from one bin to the next without a dense cumulative constraint.
+    matrix, rhs = incidence, skin
+    upper = np.ones(len(q))
+    integer = np.ones(len(q))
+    if interior:
+        from scipy.sparse import bmat, diags
+
+        bins, limits = _ribbon_floors(q, original, threshold)
+        n = len(limits)
+        carry = diags([np.ones(n), -np.ones(n - 1)], [0, -1], shape=(n, n))
+        matrix = bmat([[incidence, None], [bins, carry]], format="csc")
+        rhs = np.r_[skin, limits]
+        cost = np.r_[cost, np.zeros(n)]
+        upper = np.r_[upper, np.full(n, count)]
+        integer = np.r_[integer, np.zeros(n)]
+    result = milp(cost, integrality=integer, bounds=Bounds(0, upper),
+                  constraints=LinearConstraint(matrix, rhs, rhs),
                   options={"mip_rel_gap": 0.0, "time_limit": 30.0})
     if result.x is None:
         return cells
-    select = result.x > 0.5
+    select = result.x[:len(q)] > 0.5
+    if interior and np.any(np.cumsum(bins @ select - limits) > 0):
+        return cells
     if np.count_nonzero(q[select] < threshold) >= count:
         return cells
     if not np.array_equal(incidence @ select, skin) or (abs(incidence) @ select > 2).any():
@@ -114,7 +149,8 @@ def _subdivide_ribbon(x, cells, threshold):
     volume, _ = _metrics(x[new])
     if not np.isclose(volume.sum(), previous.sum(), rtol=1e-10, atol=0):
         raise RuntimeError("Ribbon subdivision changed the enclosed volume")
-    if not np.array_equal(np.unique(new), np.unique(cells)):
+    # New vertices are optional. Every vertex in the old patch must survive.
+    if not np.isin(np.unique(cells), new).all():
         return cells
     return new
 
@@ -122,7 +158,7 @@ def _subdivide_ribbon(x, cells, threshold):
 class _Patch:
     """Mutable adjacency for the stars of the original low-quality vertices."""
 
-    def __init__(self, dm, x, cells, targets, threshold, ribbon=None):
+    def __init__(self, dm, x, cells, targets, threshold, ribbon=None, steiner=False):
         self.dm = dm
         self.threshold = threshold
         self.labels = [
@@ -149,7 +185,7 @@ class _Patch:
         for i in np.flatnonzero(incident):
             self.add(i, tuple(cells[i]))
         if ribbon is not None:
-            self.subdivide(ribbon)
+            self.subdivide(ribbon, set(targets) if steiner else None)
             return
         for i in reversed(targets):
             if i in self.cells:
@@ -165,7 +201,28 @@ class _Patch:
                 break
             pending = remaining
 
-    def subdivide(self, selected):
+    def _interior_subdivision(self, old, hosts):
+        """Consider one strictly interior point per poor cell in each search."""
+        corners = self.x[old]
+        if not len(hosts):
+            return old
+        # Positive barycentric weights keep each proposal strictly inside
+        # its host, including close to the trench and on a curved ribbon.
+        p = corners[hosts]
+        centres = p.mean(axis=1)
+        distance = np.linalg.norm(p[:, :, None] - p[:, None, :], axis=-1)
+        remote = p[np.arange(len(p)), distance.sum(axis=2).argmax(axis=1)]
+        start = self.next_vertex
+        stop = start + len(hosts)
+        for candidate in (centres, (4 * centres + remote) / 5):
+            self.x[start:stop] = candidate
+            new = _subdivide_ribbon(self.x, old, self.threshold,
+                                    interior=zip(hosts, range(start, stop)))
+            if new is not old:
+                return new
+        return old
+
+    def subdivide(self, selected, steiner_targets):
         """Keep each cell region and each side of the labelled sheet separate."""
         remaining = {i for i in self.cells if selected[i]
                      and not self.shared[list(self.cells[i])].any()}
@@ -189,7 +246,11 @@ class _Patch:
             faces = Counter(f for row in old for f in _faces(row))
             if any(self.labelled(f) for f, n in faces.items() if n == 2):
                 continue
-            new = _subdivide_ribbon(self.x, old, self.threshold)
+            if steiner_targets is not None:
+                hosts = [k for k, i in enumerate(group) if i in steiner_targets]
+                new = self._interior_subdivision(old, hosts)
+            else:
+                new = _subdivide_ribbon(self.x, old, self.threshold)
             if new is old:
                 continue
             edges = {e for row in old for e in _edges(row)}
@@ -197,8 +258,16 @@ class _Patch:
             if any(self.labelled(e) for e in edges - updated):
                 continue
             if any(self.edges[e] or len(self.dm.getJoin([int(v + self.v0) for v in e]))
-                   for e in updated - edges):
+                   for e in updated - edges if max(e) < self.nv):
                 continue
+            # Compact accepted proposals before rebuilding the DMPlex. A
+            # discarded candidate must never become an isolated mesh point.
+            added = new >= self.next_vertex
+            used, inverse = np.unique(new[added], return_inverse=True)
+            stop = self.next_vertex + len(used)
+            self.x[self.next_vertex:stop] = self.x[used]
+            new[added] = self.next_vertex + inverse
+            self.next_vertex = stop
             self.commit(group, new)
 
     def add(self, i, cell):
@@ -322,7 +391,7 @@ class _Patch:
             layer = following
 
 
-def _improve(mesh, threshold, verbose, smooth, ribbon=None):
+def _improve(mesh, threshold, verbose, smooth, ribbon=None, steiner=False):
     from underworld3.utilities.tetrahedral_smoothing import _fixed_vertices, _smooth
     from underworld3.utilities.fault_split import (
         _track_fault_records,
@@ -355,7 +424,7 @@ def _improve(mesh, threshold, verbose, smooth, ribbon=None):
             x = _smooth(x, cells, quality, fixed, threshold)
             targets = np.flatnonzero(quality < threshold)
         moved = np.any(x != original)
-        patch = _Patch(dm, x, cells, targets, threshold, ribbon)
+        patch = _Patch(dm, x, cells, targets, threshold, ribbon, steiner)
     except Exception as exc:
         # A rank-local failure must reach peers before the collective rebuild.
         failure = str(exc)

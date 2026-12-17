@@ -144,3 +144,52 @@ def test_ribbon_selection_and_protected_faces():
     np.testing.assert_array_equal(mesh.X.coords, result.X.coords)
     protected = _mesh(protect=True)
     assert protected.improve_ribbon_quality("Region", 12) is protected
+
+
+@pytest.mark.tier_b
+def test_ribbon_interior_steiner_point():
+    """A fixed polyhedron admitting an interior subdivision above 0.1."""
+    from underworld3.utilities import tetrahedral_quality as quality
+
+    points = np.array([[1, 3, -2], [0, -3, 3], [0, 3, 2], [2, 1, -3], [1, 1, 3],
+                       [-3, 0, -3], [-2, 2, 1], [-1, 1, 2], [0, 0, 3]], dtype=float)
+    cells = np.array([[1, 3, 5, 7], [0, 3, 4, 7], [1, 3, 7, 8], [1, 3, 4, 8],
+                      [3, 4, 7, 8], [0, 2, 4, 7], [2, 4, 7, 8], [1, 5, 6, 7],
+                      [0, 2, 6, 7], [3, 5, 6, 7], [0, 3, 5, 6], [0, 3, 6, 7]],
+                     dtype=PETSc.IntType)
+    p = points[cells]
+    flip = np.linalg.det(p[:, 1:] - p[:, :1]) > 0
+    cells[flip] = cells[flip][:, [1, 0, 2, 3]]
+    dm = PETSc.DMPlex().createFromCellList(3, cells, points, interpolate=True)
+    for label in ("Outer", "Slab", "Region"):
+        dm.createLabel(label)
+    dm.markBoundaryFaces("Outer", 1)
+    for i in range(len(cells)):
+        dm.setLabelValue("Region", i, 12)
+    mesh = uw.discretisation.Mesh(dm, simplex=True, boundaries=Walls)
+    result = mesh.improve_ribbon_quality("Region", 12, min_scaled_jacobian=0.1, steiner=True)
+    xyz = result.X.coords
+    np.testing.assert_array_equal(xyz[:len(points)], points)
+    assert len(xyz) > len(points)
+    tets = quality.ps._tet_vertices(result.dm)
+    assert len(np.unique(tets)) == len(xyz)
+    volume, q = quality._metrics(xyz[tets])
+    np.testing.assert_allclose(volume.sum(), quality._metrics(p)[0].sum(), rtol=1e-12)
+    assert q.min() >= 0.1
+    assert result.cells_labelled("Region", 12).all()
+    assert result.dm.getStratumSize("Outer", 1) == dm.getStratumSize("Outer", 1)
+
+
+@pytest.mark.tier_b
+def test_ribbon_steiner_quality_floors():
+    """A drop in count must not trade two marginal cells for a severe sliver."""
+    from underworld3.utilities.tetrahedral_quality import _ribbon_floors
+
+    q = np.array([0.004, 0.008, 0.009, 0.005, 0.0085, 0.010])
+    original = np.array([True, True, True, False, False, False])
+    rows, bounds = _ribbon_floors(q, original, 0.01)
+    # Running spare capacity is the old cumulative count minus the new one.
+    unsafe = np.array([1, 0, 0, 1, 0, 1])
+    safe = np.array([1, 0, 0, 0, 1, 1])
+    np.testing.assert_array_equal(np.cumsum(bounds - rows @ unsafe), [0, -1, 0])
+    np.testing.assert_array_equal(np.cumsum(bounds - rows @ safe), [0, 0, 0])

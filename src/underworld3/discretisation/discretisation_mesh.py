@@ -10410,7 +10410,7 @@ class Mesh(Stateful, uw_object):
         return child
 
     def improve_ribbon_quality(self, label, value=None, *, min_scaled_jacobian=0.01,
-                               verbose=False):
+                               steiner=False, verbose=False):
         """Retriangulate neighbouring ribbon prisms without moving any vertices.
 
         Parameters
@@ -10422,6 +10422,10 @@ class Mesh(Stateful, uw_object):
         min_scaled_jacobian : float
             Target quality. Each accepted patch has fewer cells below this
             target and preserves or improves its minimum scaled Jacobian.
+        steiner : bool, optional
+            Offer interior points in substandard tetrahedra. The default
+            uses only existing vertices. Original coordinates, labelled
+            faces and the skin remain fixed in both modes.
         verbose : bool
             Report hierarchy construction.
 
@@ -10441,7 +10445,8 @@ class Mesh(Stateful, uw_object):
         from underworld3.utilities.tetrahedral_quality import _improve
 
         selected = self.cells_labelled(label, value)
-        return _improve(self, min_scaled_jacobian, verbose, smooth=False, ribbon=selected)
+        return _improve(self, min_scaled_jacobian, verbose, smooth=False, ribbon=selected,
+                        steiner=steiner)
 
     def improve_mesh_quality(self, min_scaled_jacobian=0.01, *, smooth=True, verbose=False):
         """Improve tetrahedra while preserving exterior and interface geometry.
