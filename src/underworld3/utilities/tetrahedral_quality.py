@@ -49,10 +49,80 @@ def _interior_point(x, shell, opposite):
     return None
 
 
+def _subdivide_ribbon(x, cells, threshold):
+    """Choose tetrahedra jointly across neighbouring prisms with a fixed skin.
+
+    Each column of the incidence matrix is the signed boundary of a
+    positively oriented candidate. Matching the old boundary cancels
+    interior faces and preserves the winding number everywhere off the
+    faces. Positive orientation then gives single coverage inside and
+    zero outside. Check face multiplicities and volume before sewing.
+    """
+    from scipy.optimize import Bounds, LinearConstraint, milp
+    from scipy.sparse import coo_matrix
+
+    previous, initial = _metrics(x[np.sort(cells, axis=1)])
+    count = np.count_nonzero(initial < threshold)
+    if not count or initial.min() <= 0:
+        return cells
+    neighbours = defaultdict(list)
+    for i, cell in enumerate(cells):
+        for face in _faces(cell):
+            neighbours[face].append(i)
+    # Two face crossings include the opposite corners of adjacent prisms.
+    vertices = [set(row) for row in cells.tolist()]
+    for _ in range(2):
+        expanded = [row.copy() for row in vertices]
+        for pair in neighbours.values():
+            if len(pair) == 2:
+                a, b = pair
+                expanded[a].update(vertices[b])
+                expanded[b].update(vertices[a])
+        vertices = expanded
+    choices = {tet for row in vertices for tet in combinations(sorted(row), 4)}
+    tets = np.asarray(sorted(choices), dtype=np.int64)
+    _, q = _metrics(x[tets])
+    keep = q >= initial.min()
+    tets, q = tets[keep], q[keep]
+    index = {tuple(row): i for i, row in enumerate(tets)}
+    original = np.zeros(len(tets), dtype=bool)
+    original[[index[tuple(sorted(row))] for row in cells]] = True
+
+    p = x[tets]
+    signs = np.sign(np.linalg.det(p[:, 1:] - p[:, :1]))
+    faces = tets[:, list(combinations(range(4), 3))].reshape(-1, 3)
+    _, rows = np.unique(faces, axis=0, return_inverse=True)
+    data = (signs[:, None] * [1, -1, 1, -1]).ravel()
+    incidence = coo_matrix((data, (rows.ravel(), np.arange(len(data)) // 4))).tocsc()
+    skin = incidence @ original
+
+    # A single failed cell outweighs all tie-breaks combined. Prefer a
+    # smaller quality deficit, then fewer changes to the original fill.
+    deficit = np.maximum(0, 1 - q / threshold)
+    cost = (q < threshold) + (deficit**2 + (~original) / len(q)) / (len(q) + 1)
+    result = milp(cost, integrality=1, bounds=Bounds(0, 1),
+                  constraints=LinearConstraint(incidence, skin, skin),
+                  options={"mip_rel_gap": 0.0, "time_limit": 30.0})
+    if result.x is None:
+        return cells
+    select = result.x > 0.5
+    if np.count_nonzero(q[select] < threshold) >= count:
+        return cells
+    if not np.array_equal(incidence @ select, skin) or (abs(incidence) @ select > 2).any():
+        raise RuntimeError("Invalid ribbon face pairing")
+    new = tets[select]
+    volume, _ = _metrics(x[new])
+    if not np.isclose(volume.sum(), previous.sum(), rtol=1e-10, atol=0):
+        raise RuntimeError("Ribbon subdivision changed the enclosed volume")
+    if not np.array_equal(np.unique(new), np.unique(cells)):
+        return cells
+    return new
+
+
 class _Patch:
     """Mutable adjacency for the stars of the original low-quality vertices."""
 
-    def __init__(self, dm, x, cells, targets, threshold):
+    def __init__(self, dm, x, cells, targets, threshold, ribbon=None):
         self.dm = dm
         self.threshold = threshold
         self.labels = [
@@ -78,6 +148,9 @@ class _Patch:
         incident = np.isin(cells, np.unique(cells[targets])).any(axis=1)
         for i in np.flatnonzero(incident):
             self.add(i, tuple(cells[i]))
+        if ribbon is not None:
+            self.subdivide(ribbon)
+            return
         for i in reversed(targets):
             if i in self.cells:
                 self.repair(i)
@@ -91,6 +164,42 @@ class _Patch:
             if len(remaining) == len(pending):
                 break
             pending = remaining
+
+    def subdivide(self, selected):
+        """Keep each cell region and each side of the labelled sheet separate."""
+        remaining = {i for i in self.cells if selected[i]
+                     and not self.shared[list(self.cells[i])].any()}
+        while remaining:
+            seed = min(remaining)
+            region = self.region(seed)
+            remaining.remove(seed)
+            group = [seed]
+            # Bound the size of each binary problem on very long ribbons.
+            for i in group:
+                for face in _faces(self.cells[i]):
+                    if self.labelled(face):
+                        continue
+                    for j in self.faces[face] & remaining:
+                        if self.region(j) == region and len(group) < 512:
+                            remaining.remove(j)
+                            group.append(j)
+            old = np.array([sorted(self.cells[i]) for i in group])
+            # A patch wrapping around the end of a labelled slit must not
+            # erase that internal face or an independently labelled edge.
+            faces = Counter(f for row in old for f in _faces(row))
+            if any(self.labelled(f) for f, n in faces.items() if n == 2):
+                continue
+            new = _subdivide_ribbon(self.x, old, self.threshold)
+            if new is old:
+                continue
+            edges = {e for row in old for e in _edges(row)}
+            updated = {e for row in new for e in _edges(row)}
+            if any(self.labelled(e) for e in edges - updated):
+                continue
+            if any(self.edges[e] or len(self.dm.getJoin([int(v + self.v0) for v in e]))
+                   for e in updated - edges):
+                continue
+            self.commit(group, new)
 
     def add(self, i, cell):
         self.cells[i] = cell
@@ -133,6 +242,13 @@ class _Patch:
         previous = _metrics(self.x[np.asarray(old_cells)])[0].sum()
         if not np.all(quality > self.threshold) or abs(volume.sum() - previous) > 1e-10 * previous:
             return False
+        self.commit(old, new)
+        if point is not None:
+            self.next_vertex += 1
+        return True
+
+    def commit(self, old, new):
+        """Apply an accepted subdivision within one cell region."""
         region = self.region(next(iter(old)))
         for i in old:
             cell = self.cells.pop(i)
@@ -146,9 +262,6 @@ class _Patch:
             self.add(self.next_cell, cell)
             self.regions[self.next_cell] = region
             self.next_cell += 1
-        if point is not None:
-            self.next_vertex += 1
-        return True
 
     def repair(self, i):
         """Replace a three-cell ring directly or cone a small cavity to a new point."""
@@ -209,7 +322,7 @@ class _Patch:
             layer = following
 
 
-def _improve(mesh, threshold, verbose, smooth):
+def _improve(mesh, threshold, verbose, smooth, ribbon=None):
     from underworld3.utilities.tetrahedral_smoothing import _fixed_vertices, _smooth
     from underworld3.utilities.fault_split import (
         _track_fault_records,
@@ -230,6 +343,8 @@ def _improve(mesh, threshold, verbose, smooth):
         block = slice(start, start + 65536)
         quality[block] = _metrics(x[cells[block]])[1]
     targets = np.flatnonzero(quality < threshold)
+    if ribbon is not None:
+        targets = targets[ribbon[targets]]
     if not comm.allreduce(len(targets), op=MPI.SUM):
         return mesh
     fixed = _fixed_vertices(dm, len(x)) if smooth else None
@@ -240,7 +355,7 @@ def _improve(mesh, threshold, verbose, smooth):
             x = _smooth(x, cells, quality, fixed, threshold)
             targets = np.flatnonzero(quality < threshold)
         moved = np.any(x != original)
-        patch = _Patch(dm, x, cells, targets, threshold)
+        patch = _Patch(dm, x, cells, targets, threshold, ribbon)
     except Exception as exc:
         # A rank-local failure must reach peers before the collective rebuild.
         failure = str(exc)

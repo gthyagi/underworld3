@@ -131,3 +131,16 @@ def test_smoothing_moves_only_the_free_vertex():
     dm.setLabelValue("Slab", int(face), 2)
     assert mesh.improve_mesh_quality() is mesh
     assert np.array_equal(mesh.X.coords, xyz)
+
+
+@pytest.mark.tier_b
+def test_ribbon_selection_and_protected_faces():
+    mesh = _mesh()
+    assert mesh.improve_ribbon_quality("Region", 13) is mesh
+    result = mesh.improve_ribbon_quality("Region", 12)
+    assert result.dm.getHeightStratum(0) == (0, 2)
+    assert result.dm.getStratumSize("Region", 12) == 2
+    assert result.dm.getStratumSize("Outer", 1) == 6
+    np.testing.assert_array_equal(mesh.X.coords, result.X.coords)
+    protected = _mesh(protect=True)
+    assert protected.improve_ribbon_quality("Region", 12) is protected

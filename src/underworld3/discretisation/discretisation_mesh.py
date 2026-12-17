@@ -10409,6 +10409,40 @@ class Mesh(Stateful, uw_object):
             _hand_on_fault_records(child, self, *earlier)
         return child
 
+    def improve_ribbon_quality(self, label, value=None, *, min_scaled_jacobian=0.01,
+                               verbose=False):
+        """Retriangulate neighbouring ribbon prisms without moving any vertices.
+
+        Parameters
+        ----------
+        label : str
+            Cell label of the unsplit ribbon, e.g. ``"WeakZone"``.
+        value : int, optional
+            Restrict the search to one stratum of the label.
+        min_scaled_jacobian : float
+            Target quality. Each accepted patch has fewer cells below this
+            target and preserves or improves its minimum scaled Jacobian.
+        verbose : bool
+            Report hierarchy construction.
+
+        Returns
+        -------
+        Mesh
+            A child mesh or the original mesh if no subdivision was accepted.
+            Labelled faces and the exterior remain fixed. Cells touching
+            partition seams are skipped. Apply before creating solution fields.
+
+        Notes
+        -----
+        This bounded local search solves a binary face matching problem on
+        each side of the sheet. Adjacent prisms can exchange tetrahedra.
+        It does not guarantee that every cell reaches the target.
+        """
+        from underworld3.utilities.tetrahedral_quality import _improve
+
+        selected = self.cells_labelled(label, value)
+        return _improve(self, min_scaled_jacobian, verbose, smooth=False, ribbon=selected)
+
     def improve_mesh_quality(self, min_scaled_jacobian=0.01, *, smooth=True, verbose=False):
         """Improve tetrahedra while preserving exterior and interface geometry.
 
