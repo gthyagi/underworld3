@@ -284,6 +284,12 @@ extensions = [
         extra_compile_args=extra_compile_args,
         **conf,
     ),
+    Extension(
+        "underworld3.utilities._facet_tree",
+        sources=["src/underworld3/utilities/_facet_tree.pyx"],
+        extra_compile_args=extra_compile_args,
+        **conf,
+    ),
     # Bulk DMPlex topology tables (closures by depth, supports, per-cell
     # sections) in one C loop per stratum, for the fault and add-on machinery.
     Extension(

@@ -1487,6 +1487,11 @@ def _reach_query(X, reach):
     return query
 
 
+# For a regional sheet the all-pairs point/triangle table can have billions
+# of entries. Small patches retain the direct distance calculation.
+_TREE_FACETS = 1024
+
+
 def _sheet_distance_within(X, pts, tris, reach):
     """Point-to-sheet distance, EXACT wherever it is below ``reach``.
 
@@ -1503,6 +1508,9 @@ def _sheet_distance_within(X, pts, tris, reach):
     best = 2.0 * np.maximum(reach, 1e-30)
     if not len(X) or not len(tris):
         return best
+    if len(tris) >= _TREE_FACETS:
+        distances = _sheet_distance(X, pts, tris)
+        return np.where(distances <= reach, distances, best)
     query = _reach_query(X, reach)
     for t in tris:
         A, B, C = pts[t[0]], pts[t[1]], pts[t[2]]
@@ -1518,40 +1526,17 @@ def _sheet_distance_within(X, pts, tris, reach):
 def _sheet_distance(X, pts, tris):
     """Distance from each point of ``X`` to a triangulated sheet.
 
-    Exact point-to-triangle distance, looped over the sheet's triangles and
-    vectorised over the query points — the sheet is small (hundreds of
-    triangles) and the mesh is what is large.
+    Share the nearest-facet calculation for full-resolution fault sheets.
     """
-    best = np.full(len(X), np.inf)
-    for t in tris:
-        A, B, C = pts[t[0]], pts[t[1]], pts[t[2]]
-        ab, ac = B - A, C - A
-        n = np.cross(ab, ac)
-        nn = float(n @ n)
-        rel = X - A
-        # Barycentric coordinates of the plane projection.
-        d00, d01, d11 = float(ab @ ab), float(ab @ ac), float(ac @ ac)
-        d20, d21 = rel @ ab, rel @ ac
-        denom = d00 * d11 - d01 * d01
-        v = (d11 * d20 - d01 * d21) / denom
-        w = (d00 * d21 - d01 * d20) / denom
-        inside = (v >= 0.0) & (w >= 0.0) & (v + w <= 1.0)
-        d_plane = np.abs(rel @ n) / np.sqrt(nn)
-        # Outside the triangle: distance to the nearest of its three edges.
-        d_edge = np.full(len(X), np.inf)
-        for P, Q in ((A, B), (B, C), (C, A)):
-            e = Q - P
-            u = np.clip(((X - P) @ e) / float(e @ e), 0.0, 1.0)
-            d_edge = np.minimum(
-                d_edge, np.linalg.norm(X - (P + u[:, None] * e), axis=1))
-        best = np.minimum(best, np.where(inside, d_plane, d_edge))
-    return best
+    return _nearest_facet(X, pts, tris)[0]
 
 
 def _nearest_facet(X, pts, tris):
-    """``(distance, facet index)`` from each point of ``X`` to a
-    triangulated sheet — :func:`_sheet_distance` keeping the argmin, for
-    when the answer is WHICH facet a point lies on, not how far it is."""
+    """Distance and original index of the nearest triangle for each query."""
+    if len(tris) >= _TREE_FACETS:
+        from underworld3.utilities._facet_tree import nearest_facets
+
+        return nearest_facets(X, pts, tris)
     best = np.full(len(X), np.inf)
     which = np.zeros(len(X), dtype=np.int64)
     for k, t in enumerate(tris):
@@ -1968,7 +1953,14 @@ def _carve_cavity_3d(dm, X, cells, sheet_pts, sheet_tris, clearance,
 
     drop = victim[cells].any(axis=1)
     cen = X[cells].mean(axis=1)
-    cen_query = _reach_query(cen, h_cell)
+    # A large triangle can span millions of empty fine-grid bins. Query
+    # one spatial tree per diameter octave, then apply the exact reach below.
+    from scipy.spatial import cKDTree
+    groups = []
+    octave = np.frexp(h_cell)[1]
+    for level in np.unique(octave):
+        indices = np.flatnonzero(octave == level)
+        groups.append((cKDTree(cen[indices]), indices, h_cell[indices].max()))
     for t in sheet_tris:
         A, B, C = sheet_pts[t[0]], sheet_pts[t[1]], sheet_pts[t[2]]
         n = np.cross(B - A, C - A)
@@ -1976,7 +1968,8 @@ def _carve_cavity_3d(dm, X, cells, sheet_pts, sheet_tris, clearance,
         diam = max(np.linalg.norm(B - A), np.linalg.norm(C - A),
                    np.linalg.norm(C - B))
         centre = (A + B + C) / 3.0
-        cand = cen_query(centre - diam, centre + diam)
+        cand = np.concatenate([indices[tree.query_ball_point(centre, diam + largest)]
+                               for tree, indices, largest in groups])
         if not len(cand):
             continue
         near_c = (np.linalg.norm(cen[cand] - centre, axis=1)
@@ -2639,12 +2632,15 @@ def _closed_shell_3d(dm, X, cells, drop, victim, held_cells, shared_chart,
     fS, fE = dm.getHeightStratum(1)
     pStart, _pEnd = dm.getChart()
 
-    face_verts = {}
-    face_support = {}
-    for f in range(fS, fE):
-        face_support[f] = [int(c) - cS for c in dm.getSupport(f)]
-        face_verts[f] = [int(p) - vS for p in dm.getTransitiveClosure(f)[0]
-                         if vS <= int(p) < vS + len(X)]
+    # Only the shell requires vertex triples. Keep the millions of interior
+    # faces as a compact adjacency table, with a sentinel for open faces.
+    from underworld3.utilities._plex_topology import closure_points, supports
+    face_support = supports(dm, np.arange(fS, fE))
+    if face_support.shape[1] == 1:
+        face_support = np.pad(face_support, ((0, 0), (0, 1)), constant_values=-1)
+    if face_support.shape[1] != 2:
+        raise RuntimeError("A cavity requires a manifold tetrahedral mesh")
+    face_support[face_support >= 0] -= cS
 
     held = np.zeros(len(cells), dtype=bool)
     if held_cells:
@@ -2653,18 +2649,18 @@ def _closed_shell_3d(dm, X, cells, drop, victim, held_cells, shared_chart,
     for _round in range(20):
         shell = []
         cap_faces = []
-        for f in range(fS, fE):
-            support = face_support[f]
-            n_in = sum(1 for c in support if drop[c])
-            if n_in == 0:
-                continue
-            if len(support) == 1:
+        removed = np.append(drop, False)
+        boundary = np.flatnonzero(removed[face_support[:, 0]] != removed[face_support[:, 1]])
+        triples = closure_points(dm, boundary + fS, 0) - vS
+        for row, vertices in zip(boundary, triples):
+            f = int(row + fS)
+            verts = vertices.tolist()
+            if face_support[row, 1] < 0:
                 if shared_chart[f - pStart]:
                     raise RuntimeError(
                         f"the {noun}'s cavity touches a partition seam "
                         "after the gather; the region marking under-reached. "
                         "A defect, not a configuration error.")
-                verts = face_verts[f]
                 if open_vertex is not None and all(
                         open_vertex[v] for v in verts):
                     cap_faces.append((f, verts))
@@ -2675,8 +2671,8 @@ def _closed_shell_3d(dm, X, cells, drop, victim, held_cells, shared_chart,
                 # for a caller that reports the numbers (_sheet_wall_refusal)
                 err.wall_face, err.drop, err.rounds = list(verts), drop.copy(), _round
                 raise err
-            if n_in == 1:
-                shell.append((f, face_verts[f]))
+            else:
+                shell.append((f, verts))
         edge_count = Counter()
         for _f, verts in shell + cap_faces:
             a, b, c = sorted(verts)
@@ -2686,11 +2682,14 @@ def _closed_shell_3d(dm, X, cells, drop, victim, held_cells, shared_chart,
         grow = np.zeros(len(cells), dtype=bool)
         if bad:
             for a, b in bad:
-                grow |= (cells == a).any(axis=1) & (cells == b).any(axis=1)
+                star = dm.getTransitiveClosure(vS + a, useCone=False)[0]
+                incident = star[(star >= cS) & (star < _cE)] - cS
+                grow[incident[(cells[incident] == b).any(axis=1)]] = True
         else:
             grow |= _enclosed_kept_cells(face_support, drop)
             for v in _pinched_shell_vertices(shell + cap_faces):
-                grow |= (cells == v).any(axis=1)
+                star = dm.getTransitiveClosure(vS + v, useCone=False)[0]
+                grow[star[(star >= cS) & (star < _cE)] - cS] = True
             if not grow.any():
                 break
         if (grow & held).any():
@@ -2718,25 +2717,18 @@ def _enclosed_kept_cells(face_support, drop):
     through faces shared with other kept cells; whatever the flood misses is
     wholly enclosed by dropped cells. Returns a cell mask.
     """
-    neighbours = [[] for _ in range(len(drop))]
-    reached = np.zeros(len(drop), dtype=bool)
-    stack = []
-    for support in face_support.values():
-        if len(support) == 1:
-            c = support[0]
-            if not drop[c] and not reached[c]:
-                reached[c] = True
-                stack.append(c)
-        elif not drop[support[0]] and not drop[support[1]]:
-            neighbours[support[0]].append(support[1])
-            neighbours[support[1]].append(support[0])
-    while stack:
-        c = stack.pop()
-        for j in neighbours[c]:
-            if not reached[j]:
-                reached[j] = True
-                stack.append(j)
-    return ~drop & ~reached
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    left, right = face_support.T
+    opened = right < 0
+    joined = ~opened & ~drop[left] & ~drop[right]
+    graph = csr_matrix((np.ones(joined.sum(), dtype=bool), (left[joined], right[joined])),
+                       shape=(len(drop), len(drop)))
+    count, component = connected_components(graph, directed=False)
+    exterior = np.zeros(count, dtype=bool)
+    exterior[component[left[opened]]] = True
+    return ~drop & ~exterior[component]
 
 
 def _pinched_shell_vertices(faces):
@@ -3451,9 +3443,7 @@ def place_sheet(dm, points, triangles, label=CUT_LABEL, label_value=1,
             held_cells.add(int(c) - cS)
     held_counts = _interior_face_counts_3d(dm_work)
 
-    from underworld3.utilities.edge_split import cell_diameters
-    h_mean = np.array([float(cell_diameters(dm_work).sum()) if len(cells)
-                       else 0.0, float(len(cells))])
+    h_mean = np.array([float(_h_cell.sum()), float(len(cells))])
     comm.Allreduce(MPI.IN_PLACE, h_mean, op=MPI.SUM)
     h = float(h_mean[0] / h_mean[1])
 
