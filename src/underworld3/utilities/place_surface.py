@@ -3080,7 +3080,7 @@ def _rebuild_sewn(dm, drop_cell_ids, victim_ids, made_cells, placed,
           if vS <= p < vE] for c in range(cS, cE)],
         dtype=np.int64).reshape(cE - cS, nvc)
     kept = cell_verts[keep_cell]
-    nc_new = int(keep_cell.sum()) + len(made_cells)
+    nc_new = len(kept) + len(made_cells)
     nv_new = n_surv + len(placed)
 
     # Orient every made cell to the KEPT cells' handedness before wiring.
@@ -3132,7 +3132,7 @@ def _rebuild_sewn(dm, drop_cell_ids, victim_ids, made_cells, placed,
     for i, cell in enumerate(kept):
         new.setCone(i, [nc_new + int(v_old_to_compact[v]) for v in cell])
     for j, cell in enumerate(made_cells):
-        new.setCone(int(keep_cell.sum()) + j,
+        new.setCone(len(kept) + j,
                     [v_uninterp(v) for v in cell])
     new.symmetrize()
     new.stratify()
