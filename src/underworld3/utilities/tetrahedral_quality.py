@@ -158,7 +158,8 @@ def _subdivide_ribbon(x, cells, threshold, *, interior=()):
 class _Patch:
     """Mutable adjacency for the stars of the original low-quality vertices."""
 
-    def __init__(self, dm, x, cells, targets, threshold, ribbon=None, steiner=False):
+    def __init__(self, dm, x, cells, targets, threshold, ribbon=None, steiner=False,
+                 face_insertion=False):
         self.dm = dm
         self.threshold = threshold
         self.labels = [
@@ -184,6 +185,11 @@ class _Patch:
         incident = np.isin(cells, np.unique(cells[targets])).any(axis=1)
         for i in np.flatnonzero(incident):
             self.add(i, tuple(cells[i]))
+        if face_insertion:
+            for i in targets:
+                if i in self.cells:
+                    self._fill_from_face(i)
+            return
         if ribbon is not None:
             self.subdivide(ribbon, set(targets) if steiner else None)
             return
@@ -332,6 +338,67 @@ class _Patch:
             self.regions[self.next_cell] = region
             self.next_cell += 1
 
+    def _fill_from_face(self, i):
+        """Look for a new apex on the cell side of a protected triangle."""
+        for face in _faces(self.cells[i]):
+            if not self.labelled(face):
+                continue
+            p = self.x[list(face)]
+            normal = np.cross(p[1] - p[0], p[2] - p[0])
+            opposite = next(v for v in self.cells[i] if v not in face)
+            normal *= np.sign(normal @ (self.x[opposite] - p[0])) / np.linalg.norm(normal)
+            lengths = np.linalg.norm(p - np.roll(p, -1, axis=0), axis=1)
+            tip = p[(lengths.argmin() + 2) % 3]
+            base = (p.sum(axis=0) - tip) / 2
+            # Search along the longest median of a thin face. Scale the
+            # distance from the face by its diameter, independent of units.
+            for height in (0.2, 0.15, 0.25, 0.1, 0.3, 0.4, 0.5, 0.075, 0.35, 0.6):
+                offset = height * lengths.max() * normal
+                for fraction in (0.5, 0.6, 0.7, 0.4, 0.8, 0.3, 0.9, 0.2):
+                    point = base + fraction * (tip - base) + offset
+                    if self._grow_cone(i, point):
+                        return True
+        return False
+
+    def _grow_cone(self, i, point):
+        """Expand across faces whose cones are inverted or below the quality floor."""
+        old = {i}
+        while len(old) <= 48:
+            shell = []
+            opposite = []
+            for j in sorted(old):
+                cell = self.cells[j]
+                if any(self.shared[v] for v in cell if v < self.nv):
+                    return False
+                for f in _faces(cell):
+                    if len(self.faces[f] & old) == 2:
+                        if self.labelled(f):
+                            return False
+                        continue
+                    shell.append(f)
+                    opposite.append(next(v for v in cell if v not in f))
+            p = self.x[np.asarray(shell)]
+            a, b, c = p.transpose(1, 0, 2)
+            normal = np.cross(b - a, c - a)
+            inside = np.sum(normal * (self.x[opposite] - a), axis=1)
+            proposed = np.sum(normal * (point - a), axis=1)
+            self.x[self.next_vertex] = point
+            new = [(*f, self.next_vertex) for f in shell]
+            _, q = _metrics(self.x[np.asarray(new)])
+            failed = np.flatnonzero((inside * proposed <= 0) | (q <= self.threshold))
+            if not len(failed):
+                return self.replace(old, shell, new, point)
+            extra = set()
+            for k in failed:
+                f = shell[k]
+                if self.labelled(f) or len(self.faces[f]) != 2:
+                    return False
+                extra.update(self.faces[f] - old)
+            if any(self.region(j) != self.region(i) for j in extra):
+                return False
+            old.update(extra)
+        return False
+
     def repair(self, i):
         """Replace a three-cell ring directly or cone a small cavity to a new point."""
         layer = []
@@ -391,7 +458,19 @@ class _Patch:
             layer = following
 
 
-def _improve(mesh, threshold, verbose, smooth, ribbon=None, steiner=False):
+def _improve_exterior(mesh, label, value, threshold, verbose):
+    """Alternate face insertion with a fixed-vertex search, then smooth free nodes."""
+    for stage in ("insert", "reconnect", "insert", "smooth"):
+        protected = mesh.cells_labelled(label, value)
+        if not mesh.dm.comm.tompi4py().allreduce(int(protected.any()), op=MPI.MAX):
+            raise ValueError(f"No cells carry the requested ribbon label {label!r} ({value})")
+        mesh = _improve(mesh, threshold, verbose, smooth=stage == "smooth",
+                        ribbon=~protected, face_insertion=stage == "insert")
+    return mesh
+
+
+def _improve(mesh, threshold, verbose, smooth, ribbon=None, steiner=False,
+             face_insertion=False):
     from underworld3.utilities.tetrahedral_smoothing import _fixed_vertices, _smooth
     from underworld3.utilities.fault_split import (
         _track_fault_records,
@@ -417,14 +496,22 @@ def _improve(mesh, threshold, verbose, smooth, ribbon=None, steiner=False):
     if not comm.allreduce(len(targets), op=MPI.SUM):
         return mesh
     fixed = _fixed_vertices(dm, len(x)) if smooth else None
+    if smooth and ribbon is not None:
+        # Also protect any unlabelled vertices inside the excluded region.
+        fixed[cells[~ribbon].ravel()] = True
     original = x
     failure = None
     try:
         if smooth:
             x = _smooth(x, cells, quality, fixed, threshold)
             targets = np.flatnonzero(quality < threshold)
+            if ribbon is not None:
+                targets = targets[ribbon[targets]]
         moved = np.any(x != original)
-        patch = _Patch(dm, x, cells, targets, threshold, ribbon, steiner)
+        # Edge rings cannot cross a region label. Only the fixed connectivity
+        # search needs a subdivision mask after the target cells are selected.
+        patch = _Patch(dm, x, cells, targets, threshold,
+                       None if smooth else ribbon, steiner, face_insertion)
     except Exception as exc:
         # A rank-local failure must reach peers before the collective rebuild.
         failure = str(exc)

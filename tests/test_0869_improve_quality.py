@@ -60,7 +60,8 @@ def test_no_repair_across_labelled_sheet():
 
 
 @pytest.mark.tier_b
-def test_four_cell_ring_inserts_an_interior_vertex():
+@pytest.mark.parametrize("exterior", [False, True])
+def test_four_cell_ring_inserts_an_interior_vertex(exterior):
     # The almost flat base is two fixed triangles sharing the central diagonal.
     points = np.array(
         [
@@ -86,9 +87,26 @@ def test_four_cell_ring_inserts_an_interior_vertex():
     for face in range(*dm.getHeightStratum(1)):
         if dm.getSupportSize(face) == 1:
             dm.setLabelValue("Outer", face, 1)
+    if exterior:
+        dm.createLabel("Band")
+        dm.setLabelValue("Band", 4, 71)
     mesh = uw.discretisation.Mesh(dm, simplex=True, boundaries=Walls)
-    result = mesh.improve_mesh_quality()
-    assert result.dm.getHeightStratum(0) == (0, 9)
+    if exterior:
+        from underworld3.utilities.place_surface import _tet_vertices
+        from underworld3.utilities.tetrahedral_quality import _metrics
+
+        result = mesh.improve_ribbon_exterior("Band", 71)
+        tets = _tet_vertices(result.dm)
+        band = result.cells_labelled("Band", 71)
+        np.testing.assert_array_equal(np.sort(tets[band]), np.sort(cells[4:]))
+        vol, q = _metrics(result.X.coords[tets])
+        assert np.all(q[~band] >= 0.01)
+        np.testing.assert_allclose(vol.sum(), _metrics(points[cells])[0].sum(), rtol=1e-12)
+        with pytest.raises(ValueError, match="label"):
+            mesh.improve_ribbon_exterior("Band", 99)
+    else:
+        result = mesh.improve_mesh_quality()
+        assert result.dm.getHeightStratum(0) == (0, 9)
     assert result.dm.getStratumSize("Outer", 1) == 10
     assert np.array_equal(result.X.coords[:7], points)
     assert len(result.X.coords) == 8

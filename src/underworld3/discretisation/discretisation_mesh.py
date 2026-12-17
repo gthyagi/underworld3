@@ -10448,6 +10448,38 @@ class Mesh(Stateful, uw_object):
         return _improve(self, min_scaled_jacobian, verbose, smooth=False, ribbon=selected,
                         steiner=steiner)
 
+    def improve_ribbon_exterior(self, label, value=None, *, min_scaled_jacobian=0.01,
+                                verbose=False):
+        """Repair the surrounding tetrahedra while keeping a labelled ribbon fixed.
+
+        Parameters
+        ----------
+        label : str
+            Cell label of the ribbon to protect, e.g. ``"WeakZone"``.
+        value : int, optional
+            Protect just this stratum of the cell label.
+        min_scaled_jacobian : float
+            Quality target for the surrounding mesh.
+        verbose : bool
+            Report mesh hierarchy construction.
+
+        Returns
+        -------
+        Mesh
+            A child mesh, or the original if no improvement was possible.
+
+        Notes
+        -----
+        Apply after general quality repair and before creating solution
+        fields. The search inserts points near constrained faces, reconnects
+        local cavities, retries insertion and smooths free vertices. Candidate
+        distances scale with face size. Partition seams are protected. This
+        bounded search does not guarantee the target at every resolution.
+        """
+        from underworld3.utilities.tetrahedral_quality import _improve_exterior
+
+        return _improve_exterior(self, label, value, min_scaled_jacobian, verbose)
+
     def improve_mesh_quality(self, min_scaled_jacobian=0.01, *, smooth=True, verbose=False):
         """Improve tetrahedra while preserving exterior and interface geometry.
 
