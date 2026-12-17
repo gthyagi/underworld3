@@ -4377,6 +4377,74 @@ def _triangle_ribbon_data(points, triangles, normals):
     return triangles, G, N / np.linalg.norm(N, axis=1, keepdims=True)
 
 
+def _refine_ribbon_sheet(points, faces, normals, width, target):
+    """Bisect shared edges where the predicted ladder cells miss the target."""
+    from underworld3.utilities.tetrahedral_quality import _metrics
+
+    if not 0 < target < 1 or not np.isfinite(width) or width <= 0:
+        raise ValueError("refine_to must be between 0 and 1 and width must be positive")
+
+    original_count = len(faces)
+    parents = np.arange(original_count)
+    # Sorting the three columns follows the ladder's global diagonal rule.
+    # Winding is immaterial for the quality magnitude. The final extrusion
+    # separately checks signed volumes and face pairing.
+    pattern = np.asarray(_prism_tets(range(6), range(6)))
+    for level in range(11):
+        marked = set()
+        for start in range(0, len(faces), 8192):
+            block = faces[start:start + 8192]
+            ids = np.sort(block, axis=1)
+            mid = points[ids]
+            offset = 0.5 * width * normals[ids]
+            bad = np.zeros(len(block), dtype=bool)
+            for lower, upper in ((mid - offset, mid), (mid, mid + offset)):
+                prism = np.concatenate((lower, upper), axis=1)
+                _, q = _metrics(prism[:, pattern].reshape(-1, 4, 3))
+                bad |= q.reshape(-1, 3).min(axis=1) < target
+            edges = np.stack((block[bad], np.roll(block[bad], -1, axis=1)), axis=2)
+            lengths = np.linalg.norm(points[edges[:, :, 0]] - points[edges[:, :, 1]], axis=2)
+            longest = edges[np.arange(len(edges)), lengths.argmax(axis=1)]
+            marked.update(tuple(sorted(pair)) for pair in longest.tolist())
+        if not marked:
+            return points, faces, normals, parents
+        # A very thin or folded sheet can have an unattainable target.
+        # Bound growth and refuse before modifying the background mesh.
+        if level == 10 or len(faces) > 16 * original_count:
+            raise ValueError(f"ribbon refinement did not reach {target} after {level} passes")
+
+        # Split the longest marked edges first on both incident triangles.
+        # Each midpoint lies on its parent edge. Normalising the interpolated
+        # normal keeps the distance between opposite offset nodes at width.
+        ordered = sorted(marked, key=lambda e: (-np.linalg.norm(points[e[1]] - points[e[0]]), e))
+        midpoint = {edge: len(points) + i for i, edge in enumerate(ordered)}
+        points = np.vstack((points, points[ordered].mean(axis=1)))
+        added = normals[ordered].mean(axis=1)
+        magnitude = np.linalg.norm(added, axis=1, keepdims=True)
+        if np.any(magnitude == 0):
+            raise ValueError("opposite ribbon normals at a marked edge")
+        normals = np.vstack((normals, added / magnitude))
+
+        children, ancestry = [], []
+        for face, parent in zip(faces.tolist(), parents):
+            pending = [face]
+            while pending:
+                a, b, c = pending.pop()
+                cuts = []
+                for u, v, opposite in ((a, b, c), (b, c, a), (c, a, b)):
+                    node = midpoint.get((min(u, v), max(u, v)))
+                    if node is not None:
+                        cuts.append((node, u, v, opposite))
+                if cuts:
+                    node, u, v, opposite = min(cuts)
+                    pending.extend(((u, node, opposite), (node, v, opposite)))
+                else:
+                    children.append((a, b, c))
+                    ancestry.append(parent)
+        faces = np.asarray(children, dtype=np.int64)
+        parents = np.asarray(ancestry)
+
+
 def _extrude_triangles(points, normals, faces, width, rim_edges):
     """Subdivide the prisms on both sides of an oriented triangle mesh."""
     offset = 0.5 * width * normals
@@ -9628,7 +9696,8 @@ def _label_mid_surface(dm, spine_points, label, value, triangles=None):
 def place_fault_ribbon(base_mesh, sheet, width, *, normals=None,
                        label="Fault", label_value=41, band_label="Band",
                        band_value=71, margin_rings=2, mid_level=True,
-                       clearance=0.3, split=True, verbose=False, triangles=None):
+                       clearance=0.3, split=True, verbose=False, triangles=None,
+                       refine_to=None):
     """A split-ready fault ribbon from the fault surface's OWN mesh (#629).
 
     The conceptually simple fault-prep path: the user supplies the fault
@@ -9664,6 +9733,12 @@ def place_fault_ribbon(base_mesh, sheet, width, *, normals=None,
         unsplit weak zone use split=False, mid_level=False, margin_rings=0.
         The whole band follows the supplied outline. Vertex normals default
         to area-weighted face normals. Use clearance=0.7 near a wall.
+    refine_to : float, optional
+        For indexed triangles, bisect the longest edges of triangles whose
+        predicted ribbon tetrahedra fall below this scaled Jacobian. Original
+        vertices and piecewise planar geometry are retained. Midpoint normals
+        are interpolated and normalised. An unreachable target raises a
+        ValueError. The surrounding volume is outside this quality test.
     sheet : array_like, (nu, nv, 3) or (n, 3)
         THE FAULT surface as a structured point grid — curved is fine;
         the sheet (plus its extrapolated margin) must lie inside the
@@ -9716,7 +9791,9 @@ def place_fault_ribbon(base_mesh, sheet, width, *, normals=None,
         ``n_slit_faces``, ``n_cells``, ``n_mid_cells``, ``spacing``,
         and ``footprint`` — the FAULT-footprint cell mask (band cells
         nearest a USER grid point, not the extrapolated margin): what
-        a painted rheology or ``fac_zone`` key should use.
+        a painted rheology or ``fac_zone`` key should use. With refinement,
+        ``sheet_points``, ``sheet_triangles`` and ``sheet_normals`` describe the
+        refined sheet. ``parent_faces`` maps each child to its input triangle.
 
     Examples
     --------
@@ -9731,11 +9808,17 @@ def place_fault_ribbon(base_mesh, sheet, width, *, normals=None,
     from underworld3 import discretisation
     from underworld3.utilities.fault_split import split_fault
 
+    if refine_to is not None and triangles is None:
+        raise ValueError("refine_to requires indexed triangles")
     G = np.asarray(sheet, dtype=float)
     if triangles is not None:
         if split or mid_level or margin_rings != 0:
             raise ValueError("triangles requires split=False, mid_level=False, margin_rings=0")
         triangles, Gb, Nb = _triangle_ribbon_data(G, triangles, normals)
+        if refine_to is not None:
+            Gb, triangles, Nb, parents = _refine_ribbon_sheet(
+                Gb, triangles, Nb, width, refine_to)
+            G = Gb
         a, b, c = G[triangles].transpose(1, 0, 2)
         spacing = float(np.linalg.norm(np.vstack((b - a, c - b, a - c)), axis=1).mean())
     else:
@@ -9818,6 +9901,9 @@ def place_fault_ribbon(base_mesh, sheet, width, *, normals=None,
             "n_mid_cells": int(n_mid),
             "spacing": spacing,
             "footprint": footprint}
+    if refine_to is not None:
+        info.update(sheet_points=Gb, sheet_triangles=triangles,
+                    sheet_normals=Nb, parent_faces=parents)
     if verbose:
         import underworld3 as _uw
         _uw.pprint(f"[place_fault_ribbon {label!r}] {info['n_cells']} cells "

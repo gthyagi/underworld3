@@ -860,3 +860,28 @@ def test_irregular_ribbon_near_fixed_wall():
     assert mid is None and info["n_slit_faces"] == 3
     assert info["footprint"].sum() == 18
     np.testing.assert_array_equal(info["footprint"], mesh.cells_labelled("WeakZone", 71))
+
+
+def test_adaptive_ribbon_shared_diagonal():
+    """The two triangles of a square share one new vertex and conserve volume."""
+    from underworld3.utilities.place_surface import place_fault_ribbon, _tet_vertices
+    from underworld3.utilities.tetrahedral_quality import _metrics
+
+    base = uw.meshing.UnstructuredSimplexBox(
+        minCoords=(0., 0., 0.), maxCoords=(1., 1., 1.), cellSize=0.16)
+    points = np.array([[.3, .3, .5], [.7, .3, .5], [.7, .7, .5], [.3, .7, .5]])
+    faces = np.array([[0, 1, 2], [0, 2, 3]])
+    width = 0.0096
+    mesh, _, info = place_fault_ribbon(
+        base, points, width, triangles=faces, margin_rings=0, clearance=0.7,
+        mid_level=False, split=False, refine_to=0.01)
+    x = info["sheet_points"]
+    np.testing.assert_array_equal(x[:4], points)
+    np.testing.assert_allclose(x[4], [.5, .5, .5])
+    np.testing.assert_array_equal(np.bincount(info["parent_faces"]), [2, 2])
+    assert len(x) == 5 and info["n_slit_faces"] == 4
+    assert mesh.dm.getStratumSize("Band_skin", 71) == 24
+    cells = _tet_vertices(mesh.dm)[info["footprint"]]
+    vol, q = _metrics(mesh.X.coords[cells])
+    np.testing.assert_allclose(vol.sum() / 6, 0.4**2 * width, rtol=1e-12)
+    assert q.min() >= 0.01
