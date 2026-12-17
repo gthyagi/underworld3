@@ -2591,6 +2591,42 @@ def _outcrop_chain(pts, tris, dom_verts, dom_tris, tol=1e-9):
     return chain
 
 
+def _edge_sector_growth(X, cells, ring, edge, drop, held):
+    """Join dropped wedges while leaving the largest kept sector intact.
+
+    Around the common edge each tetrahedron joins its two opposite vertices.
+    Shared endpoints mean face adjacency. Follow the smaller-sector repair
+    in Fig. 5 of doi:10.1080/19942060.2016.1174888, retaining one sector
+    even when more than two gaps meet. At a wall the exterior already joins
+    the ends of the open fan, so only interior gaps need filling.
+    """
+    from collections import Counter
+
+    opposite = {i: set(cells[i]).difference(edge) for i in ring}
+    degree = Counter(v for pair in opposite.values() for v in pair)
+    ends = {v for v, count in degree.items() if count == 1}
+    remaining = set(ring[~drop[ring]])
+    sectors = []
+    while remaining:
+        sector = [remaining.pop()]
+        for i in sector:
+            adjacent = {j for j in remaining if opposite[i] & opposite[j]}
+            sector.extend(adjacent)
+            remaining -= adjacent
+        if not any(opposite[i] & ends for i in sector):
+            sectors.append(sector)
+
+    if not ends and sectors:
+        # A protected sector must survive. Resolve ties by geometric order
+        # so reordering the gathered tetrahedra cannot change the choice.
+        def priority(sector):
+            vertices = {v for i in sector for v in opposite[i]}
+            return held[sector].any(), len(sector), sorted(tuple(X[v]) for v in vertices)
+
+        sectors.remove(max(sectors, key=priority))
+    return [i for sector in sectors for i in sector]
+
+
 def _closed_shell_3d(dm, X, cells, drop, victim, held_cells, shared_chart,
                      noun, open_vertex=None):
     """The cavity shell over ``drop``, GROWN at pinch edges until manifold.
@@ -2646,7 +2682,10 @@ def _closed_shell_3d(dm, X, cells, drop, victim, held_cells, shared_chart,
     if held_cells:
         held[list(held_cells)] = True
 
-    for _round in range(20):
+    # Each successful repair removes at least one previously kept cell.
+    # This bounds growth by the initial kept count and allows a final check.
+    _round = 0
+    while True:
         shell = []
         cap_faces = []
         removed = np.append(drop, False)
@@ -2684,7 +2723,9 @@ def _closed_shell_3d(dm, X, cells, drop, victim, held_cells, shared_chart,
             for a, b in bad:
                 star = dm.getTransitiveClosure(vS + a, useCone=False)[0]
                 incident = star[(star >= cS) & (star < _cE)] - cS
-                grow[incident[(cells[incident] == b).any(axis=1)]] = True
+                ring = incident[(cells[incident] == b).any(axis=1)]
+                added = _edge_sector_growth(X, cells, ring, (a, b), drop, held)
+                grow[added] = True
         else:
             grow |= _enclosed_kept_cells(face_support, drop)
             for v in _pinched_shell_vertices(shell + cap_faces):
@@ -2697,11 +2738,13 @@ def _closed_shell_3d(dm, X, cells, drop, victim, held_cells, shared_chart,
                 f"closing the {noun}'s cavity shell needs a cell held "
                 "for a surface already embedded; move the object away "
                 "or raise `clearance`.")
+        grow &= ~drop
+        if not grow.any():
+            raise RuntimeError(
+                f"closing the {noun}'s cavity made no progress after {_round} "
+                f"growth rounds ({len(bad)} non-manifold edges)")
         drop |= grow
-    else:
-        raise RuntimeError(
-            f"the {noun}'s cavity shell did not close in 20 growth rounds; "
-            "raise `clearance`.")
+        _round += 1
 
     shell_verts = sorted({v for _f, verts in shell for v in verts})
     if victim[shell_verts].any():
