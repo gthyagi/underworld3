@@ -103,3 +103,31 @@ def test_four_cell_ring_inserts_an_interior_vertex():
 def test_invalid_target_is_refused():
     with pytest.raises(ValueError, match="min_scaled_jacobian"):
         _mesh().improve_mesh_quality(0)
+
+
+@pytest.mark.tier_b
+def test_smoothing_moves_only_the_free_vertex():
+    # Interior point almost touching z=0 in a unit right tetrahedron.
+    xyz = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.25, 0.25, 0.00001]]
+    )
+    cells = np.array([[1, 0, 2, 4], [1, 0, 4, 3], [1, 4, 2, 3], [4, 0, 2, 3]], dtype=PETSc.IntType)
+    dm = PETSc.DMPlex().createFromCellList(3, cells, xyz, interpolate=True)
+    dm.createLabel("Outer")
+    dm.createLabel("Slab")
+    mesh = uw.discretisation.Mesh(dm, simplex=True, boundaries=Walls)
+    assert mesh.improve_mesh_quality(smooth=False) is mesh
+    result = mesh.improve_mesh_quality()
+    moved = result.X.coords
+    assert np.array_equal(mesh.X.coords, xyz)
+    assert np.array_equal(moved[:4], xyz[:4])
+    assert len(moved) == 5 and moved[4, 2] > 0.001
+    assert result.dm.getHeightStratum(0) == (0, 4)
+    assert result.improve_mesh_quality() is result
+
+    # A face-only fault label also protects the free corner in its closure.
+    start = dm.getDepthStratum(0)[0]
+    (face,) = dm.getFullJoin([start, start + 1, start + 4])
+    dm.setLabelValue("Slab", int(face), 2)
+    assert mesh.improve_mesh_quality() is mesh
+    assert np.array_equal(mesh.X.coords, xyz)

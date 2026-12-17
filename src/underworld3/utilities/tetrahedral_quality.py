@@ -209,7 +209,8 @@ class _Patch:
             layer = following
 
 
-def _improve(mesh, threshold, verbose):
+def _improve(mesh, threshold, verbose, smooth):
+    from underworld3.utilities.tetrahedral_smoothing import _fixed_vertices, _smooth
     from underworld3.utilities.fault_split import (
         _track_fault_records,
         _carried_fault_records,
@@ -231,8 +232,14 @@ def _improve(mesh, threshold, verbose):
     targets = np.flatnonzero(quality < threshold)
     if not comm.allreduce(len(targets), op=MPI.SUM):
         return mesh
+    fixed = _fixed_vertices(dm, len(x)) if smooth else None
+    original = x
     failure = None
     try:
+        if smooth:
+            x = _smooth(x, cells, quality, fixed, threshold)
+            targets = np.flatnonzero(quality < threshold)
+        moved = np.any(x != original)
         patch = _Patch(dm, x, cells, targets, threshold)
     except Exception as exc:
         # A rank-local failure must reach peers before the collective rebuild.
@@ -240,13 +247,17 @@ def _improve(mesh, threshold, verbose):
     for error in comm.allgather(failure):
         if error is not None:
             raise RuntimeError(f"Quality repair failed before rebuild: {error}")
-    if not comm.allreduce(len(patch.removed), op=MPI.SUM):
+    if not comm.allreduce(len(patch.removed) + int(moved), op=MPI.SUM):
         return mesh
     created = [j for j in patch.cells if j >= len(cells)]
     made = np.array([patch.cells[j] for j in created], dtype=np.int64).reshape(-1, 4)
     made[made >= len(x)] = len(x) - made[made >= len(x)] - 1
     placed = patch.x[len(x) : patch.next_vertex]
     new, _, _ = ps._rebuild_sewn(dm, patch.removed, [], made, placed)
+    # All original vertices retain their local order in the rebuilt chart.
+    coords = new.getCoordinatesLocal()
+    coords.array.reshape(-1, 3)[:len(x)] = x
+    new.setCoordinatesLocal(coords)
     first = len(cells) - len(patch.removed)
     for row, j in enumerate(created, first):
         for label, val in zip(patch.labels, patch.region(j)):
