@@ -16,6 +16,7 @@ import os
 import math
 
 import underworld3 as uw
+from underworld3.meshing._grading import _set_size_field, _size_samples
 from underworld3.meshing._mesh_files import mesh_file_dir, write_gmsh
 from underworld3.meshing._sphere_surface import _generate_volume_on_convex_spheres
 from underworld3.discretisation import Mesh
@@ -40,6 +41,10 @@ def SphericalShell(
     refinement=None,
     gmsh_verbosity=0,
     verbose=False,
+    *,
+    refinement_points=None,
+    refinement_sizes=None,
+    grading=0.3,
 ):
     r"""
     Create a 3D spherical shell mesh.
@@ -57,7 +62,14 @@ def SphericalShell(
         Inner radius of the spherical shell. Set to 0 for a solid
         sphere extending to the centre.
     cellSize : float, default=0.1
-        Target mesh element size.
+        Far-field target edge length.
+    refinement_points : array_like of shape (N, 3), optional
+        Cartesian sizing samples in mesh units, identical on every rank.
+        Samples guide local resolution without prescribing mesh vertices.
+    refinement_sizes : float or array_like of shape (N,), optional
+        Positive target lengths below cellSize at the samples.
+    grading : float, default=0.3
+        Rate at which target length increases with distance from each fine zone.
     degree : int, default=1
         Degree of the mesh coordinates. Only 1, straight-sided cells, is
         supported, and any other value raises (#978). A variable's own
@@ -135,6 +147,10 @@ def SphericalShell(
     """
 
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
+
+    graded = refinement_points is not None or refinement_sizes is not None
+    if graded:
+        samples, sizes = _size_samples(refinement_points, refinement_sizes, cellSize, grading)
 
     class boundaries(Enum):
         Lower = 11
@@ -217,9 +233,13 @@ def SphericalShell(
 
         gmsh.model.occ.synchronize()
 
-        _generate_volume_on_convex_spheres()
-        write_gmsh(uw_filename)
-        gmsh.finalize()
+        try:
+            if graded:
+                _set_size_field(gmsh.model.occ, samples, sizes, cellSize, grading)
+            _generate_volume_on_convex_spheres()
+            write_gmsh(uw_filename)
+        finally:
+            gmsh.finalize()
 
     # Ensure boundaries conform (if refined)
     # This is equivalent to a partial function because it already

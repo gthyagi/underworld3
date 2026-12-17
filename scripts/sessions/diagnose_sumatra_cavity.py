@@ -11,8 +11,8 @@ from petsc4py import PETSc
 
 # Run from the mesh project, or set SUMATRA_MESH_ROOT to its directory.
 root = Path(os.environ.get("SUMATRA_MESH_ROOT", Path.cwd())).expanduser()
-source = root / "output/sumatra_slab2_mesh"
-out = root / "output/sumatra_cavity/native"
+source = Path(os.environ.get("SUMATRA_MESH_DIR", root / "output/sumatra_slab2_mesh")).expanduser()
+out = root / "output/sumatra_cavity" / source.name
 if not all((source / file).is_file() for file in ("refined.vtu", "slab.vtk")):
     raise FileNotFoundError(f"Generate refined.vtu and slab.vtk in {source} first.")
 out.mkdir(parents=True, exist_ok=True)
@@ -106,7 +106,14 @@ def diagnose(clearance):
 
 
 # %% Run both clearances independently. No tetrahedra are remeshed or saved.
-runs = {c: diagnose(c) for c in (0.30, 0.45)}
+runs = {0.30: diagnose(0.30)}
+try:
+    runs[0.45] = diagnose(0.45)
+except RuntimeError as error:
+    # A wider comparison cavity can reach the free surface near the trench.
+    if "cavity reached the domain wall" not in str(error):
+        raise
+    print(f"Clearance 0.45 rejected: {error}")
 
 # %% Save rotatable scenes and matching static previews.
 ink = "#19354c"
@@ -142,6 +149,8 @@ direction = slab.points.mean(axis=0)
 direction /= np.linalg.norm(direction)
 orient(plot, np.array(slab.center), direction, 0.39)
 for c, color, y in [(0.30, red, 823), (0.45, "#7126af", 762)]:
+    if c not in runs:
+        continue
     events, points, _ = runs[c]
     if len(events):
         last = events[:, 0].max()
