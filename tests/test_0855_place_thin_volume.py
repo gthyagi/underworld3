@@ -843,3 +843,20 @@ def test_seams_ligament_reduces_to_the_gather_path_in_serial():
     assert g[0] == l[0] and g[1] == l[1]
     assert np.array_equal(g[2], l[2])
     assert l[3] == 0
+
+
+def test_irregular_ribbon_near_fixed_wall():
+    """Keep even the all-rim triangle at the tip of an unsplit band."""
+    from underworld3.utilities.place_surface import place_fault_ribbon
+
+    base = uw.meshing.UnstructuredSimplexBox(
+        minCoords=(0., 0., 0.), maxCoords=(1., 1., 1.), cellSize=0.14)
+    points = np.array([[.3, .3, .96], [.5, .3, .96], [.7, .3, .95],
+                       [.3, .5, .96], [.5, .5, .96]])
+    triangles = np.array([[0, 1, 4], [0, 4, 3], [1, 2, 4]])
+    mesh, mid, info = place_fault_ribbon(
+        base, points, .04, triangles=triangles, margin_rings=0, clearance=0.7,
+        mid_level=False, split=False, band_label="WeakZone")
+    assert mid is None and info["n_slit_faces"] == 3
+    assert info["footprint"].sum() == 18
+    np.testing.assert_array_equal(info["footprint"], mesh.cells_labelled("WeakZone", 71))

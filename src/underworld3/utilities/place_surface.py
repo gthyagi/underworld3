@@ -4337,13 +4337,6 @@ def _ladder_assembly_3d(grid, normals, width):
     nu, nv = G.shape[:2]
     N = N / np.linalg.norm(N, axis=2)[..., None]
 
-    sheets = [G + s * (0.5 * width) * N for s in (-1.0, 0.0, 1.0)]
-    pts = np.concatenate([s.reshape(-1, 3) for s in sheets], axis=0)
-    nsheet = nu * nv
-
-    def vid(sheet, i, j):
-        return sheet * nsheet + i * nv + j
-
     # Grid quads -> two triangles, fixed diagonal (i,j)-(i+1,j+1). Winding
     # is set so the triangle is CCW seen from the +normal side, making
     # every prism right-handed and its canonical tets positively oriented
@@ -4360,11 +4353,39 @@ def _ladder_assembly_3d(grid, normals, width):
             for tri in ((a, b, c), (a, c, d)):
                 tris.append(tri[::-1] if flip else tri)
 
+    faces = [[i * nv + j for i, j in tri] for tri in tris]
+    return _extrude_triangles(G.reshape(-1, 3), N.reshape(-1, 3), faces,
+                              width, 2 * (nu + nv - 2))
+
+
+def _triangle_ribbon_data(points, triangles, normals):
+    """Validate indexed points and derive unit normals before extrusion."""
+    G = np.asarray(points, dtype=float)
+    triangles = np.asarray(triangles)
+    if (G.ndim != 2 or G.shape[1] != 3 or not np.isfinite(G).all()
+            or triangles.ndim != 2 or triangles.shape[1] != 3 or not len(triangles)
+            or triangles.dtype.kind not in "iu"
+            or not np.array_equal(np.unique(triangles), np.arange(len(G)))):
+        raise ValueError("expected finite (n, 3) points indexed by (m, 3) triangles")
+    a, b, c = G[triangles].transpose(1, 0, 2)
+    if normals is None:
+        normals = np.zeros_like(G)
+        np.add.at(normals, triangles.ravel(), np.cross(b - a, c - a).repeat(3, axis=0))
+    N = np.asarray(normals, dtype=float)
+    if N.shape != G.shape or not np.isfinite(N).all() or not np.linalg.norm(N, axis=1).all():
+        raise ValueError("expected one finite, nonzero normal per point")
+    return triangles, G, N / np.linalg.norm(N, axis=1, keepdims=True)
+
+
+def _extrude_triangles(points, normals, faces, width, rim_edges):
+    """Subdivide the prisms on both sides of an oriented triangle mesh."""
+    offset = 0.5 * width * normals
+    pts = np.vstack((points - offset, points, points + offset))
+    n = len(points)
     tets = []
     for layer in (0, 1):
-        for tri in tris:
-            prism = ([vid(layer, i, j) for i, j in tri]
-                     + [vid(layer + 1, i, j) for i, j in tri])
+        for tri in faces:
+            prism = [k * n + v for k in (layer, layer + 1) for v in tri]
             tets.extend(_prism_tets(prism, prism))
     tets = np.asarray(tets, dtype=np.int64)
 
@@ -4391,7 +4412,7 @@ def _ladder_assembly_3d(grid, normals, width):
         for f in ((a, b, c), (a, b, d), (a, c, d), (b, c, d)):
             face_use[tuple(sorted(f))] += 1
     n_boundary = sum(1 for k in face_use.values() if k == 1)
-    expected = 4 * (nu - 1) * (nv - 1) + 8 * ((nu - 1) + (nv - 1))
+    expected = 2 * len(faces) + 4 * rim_edges
     if n_boundary != expected or any(k > 2 for k in face_use.values()):
         raise RuntimeError(
             f"ladder prism subdivision internal: {n_boundary} boundary "
@@ -8757,7 +8778,8 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
 def place_thin_volume(dm, patches, width, label=ZONE_LABEL, label_value=1,
                       clearance=0.7, size=None, *, assembly="fuse",
                       mesher=None, embed=None, verbose=False,
-                      seams="gather", ligament=None, grading=0.35):
+                      seams="gather", ligament=None, grading=0.35,
+                      triangles=None):
     """Embed a THIN VOLUME of the given width around each patch, junctions free.
 
     The finite-width fault representation: each planar patch is thickened by
@@ -8839,6 +8861,10 @@ def place_thin_volume(dm, patches, width, label=ZONE_LABEL, label_value=1,
         layers and split to tets, no remesh
         (:func:`_ladder_assembly_3d`). Ladder bands must lie inside the
         domain.
+    triangles : integer array, (m, 3), optional
+        For a 3-D ladder with an irregular outline, supply one pair of
+        (n, 3) points and normals and consistently wound triangles. The
+        cavity may reach the fixed wall, but the band must remain interior.
     embed : sequence of array_like, keyword-only, 3-D ``mesher="network"``
         Planar polygons FRAGMENTED INTO the fused band as conforming
         interior surfaces — the mid-surfaces a split walks, at any width
@@ -8895,6 +8921,8 @@ def place_thin_volume(dm, patches, width, label=ZONE_LABEL, label_value=1,
     RuntimeError, ValueError
         Carve/fill refusals, always collective.
     """
+    if triangles is not None and (mesher != "ladder" or dm.getDimension() != 3):
+        raise ValueError("triangles requires a 3-D ladder")
     width = float(width)
     if width <= 0.0:
         raise ValueError("width must be positive")
@@ -8965,8 +8993,17 @@ def place_thin_volume(dm, patches, width, label=ZONE_LABEL, label_value=1,
                 # The extruded band: no CAD, no remesh — the sheet's own
                 # triangulation offset to prisms. Interior bands only
                 # (no domain clip); a protruding ladder fails the carve.
-                asm_pts, asm_tets = _ladder_assembly_3d(
-                    patches[0][0], patches[0][1], width)
+                if triangles is None:
+                    asm_pts, asm_tets = _ladder_assembly_3d(grid, grid_normals, width)
+                else:
+                    triangles, grid, grid_normals = _triangle_ribbon_data(
+                        grid, triangles, grid_normals)
+                    edges = np.vstack([triangles[:, [i, (i + 1) % 3]] for i in range(3)])
+                    _, counts = np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
+                    if counts.max() > 2 or len(np.unique(edges, axis=0)) != len(edges):
+                        raise ValueError("expected consistently oriented manifold triangles")
+                    asm_pts, asm_tets = _extrude_triangles(
+                        grid, grid_normals, triangles.tolist(), width, np.sum(counts == 1))
             elif mesher == "network":
                 # fuse + embedded mid-surfaces (interior assemblies only):
                 # the fault surfaces become conforming faces of the band,
@@ -9007,6 +9044,8 @@ def place_thin_volume(dm, patches, width, label=ZONE_LABEL, label_value=1,
                                                dom_verts, dom_tris)
     outcropping = bool(len(band_idx))
     band_outline = None
+    if outcropping and triangles is not None:
+        raise ValueError("triangulated ribbons must be interior")
     if outcropping:
         _refuse_multiple_bands(skin_tris[band_idx])
         from collections import Counter as _Counter
@@ -9121,7 +9160,8 @@ def place_thin_volume(dm, patches, width, label=ZONE_LABEL, label_value=1,
     fill = shell_vert_ids = None
     if mine:
         try:
-            deletable = near = None
+            deletable = None
+            near = on_wall if triangles is not None else None
             if outcropping:
                 dom_region, dom_planes = _coplanar_regions(dom_verts,
                                                            dom_tris)
@@ -9132,6 +9172,10 @@ def place_thin_volume(dm, patches, width, label=ZONE_LABEL, label_value=1,
                 dm_work, X, cells, skin_xyz_m, skin_tris_m, reach_v, reach_c,
                 held_cells, on_wall, shared, open_deletable=deletable,
                 open_near=near)
+            if triangles is not None:
+                # Close the cavity with the original wall facets near shallow tips.
+                shell.extend(cap_faces)
+                cap_faces = []
             touched = set()
             for c in drop_ids:
                 for q in dm_work.getTransitiveClosure(int(c) + cS)[0]:
@@ -9516,7 +9560,7 @@ def _extend_grid(grid, rings):
     return G
 
 
-def _label_mid_surface(dm, spine_points, label, value):
+def _label_mid_surface(dm, spine_points, label, value, triangles=None):
     """Label the ladder band's mid-surface faces by coordinate selection.
 
     The ladder's mid-surface is a real vertex sheet, so a fault face is
@@ -9528,21 +9572,24 @@ def _label_mid_surface(dm, spine_points, label, value):
     """
     from collections import Counter
 
-    keep = {tuple(q) for q in
-            np.asarray(spine_points, dtype=float).reshape(-1, 3)
-            .round(9).tolist()}
+    keep = {tuple(q): i for i, q in enumerate(
+        np.asarray(spine_points, dtype=float).reshape(-1, 3).round(9).tolist())}
+    if triangles is not None:
+        expected = {tuple(row) for row in np.sort(triangles, axis=1)}
     X = _coords(dm)
     fS, fE = dm.getHeightStratum(1)
     vS, vE = dm.getDepthStratum(0)
     sel = {}
+    source_ids = [keep.get(tuple(x)) for x in X.round(9)]
     for f in range(fS, fE):
         if dm.getSupportSize(f) != 2:
             continue
         verts = [int(q) - vS for q in dm.getTransitiveClosure(f)[0]
                  if vS <= int(q) < vE]
-        if all(tuple(X[v].round(9)) in keep for v in verts):
+        ids = [source_ids[v] for v in verts]
+        if None not in ids and (triangles is None or tuple(sorted(ids)) in expected):
             sel[f] = tuple(verts)
-    while True:
+    while triangles is None:
         edge_use = Counter()
         for verts in sel.values():
             a, b, c = sorted(verts)
@@ -9564,6 +9611,8 @@ def _label_mid_surface(dm, spine_points, label, value):
     # an empty selection is a hang for the peers.
     comm = dm.getComm().tompi4py()
     n_global = int(comm.allreduce(len(sel)))
+    if triangles is not None and n_global != len(triangles):
+        raise ValueError(f"found {n_global} of {len(triangles)} ribbon faces")
     if n_global == 0:
         raise ValueError(
             f"no {label!r} faces survive on the mid-surface: the inset "
@@ -9579,7 +9628,7 @@ def _label_mid_surface(dm, spine_points, label, value):
 def place_fault_ribbon(base_mesh, sheet, width, *, normals=None,
                        label="Fault", label_value=41, band_label="Band",
                        band_value=71, margin_rings=2, mid_level=True,
-                       clearance=0.3, split=True, verbose=False):
+                       clearance=0.3, split=True, verbose=False, triangles=None):
     """A split-ready fault ribbon from the fault surface's OWN mesh (#629).
 
     The conceptually simple fault-prep path: the user supplies the fault
@@ -9610,7 +9659,12 @@ def place_fault_ribbon(base_mesh, sheet, width, *, normals=None,
     ----------
     base_mesh : uw.discretisation.Mesh
         The background mesh (3-D simplex). Not modified.
-    sheet : array_like, (nu, nv, 3)
+    triangles : integer array, (m, 3), optional
+        Consistently oriented indices into an (n, 3) sheet. For an interior
+        unsplit weak zone use split=False, mid_level=False, margin_rings=0.
+        The whole band follows the supplied outline. Vertex normals default
+        to area-weighted face normals. Use clearance=0.7 near a wall.
+    sheet : array_like, (nu, nv, 3) or (n, 3)
         THE FAULT surface as a structured point grid — curved is fine;
         the sheet (plus its extrapolated margin) must lie inside the
         domain. With ``mid_level=True``, ``nu`` and ``nv`` must be odd
@@ -9678,39 +9732,46 @@ def place_fault_ribbon(base_mesh, sheet, width, *, normals=None,
     from underworld3.utilities.fault_split import split_fault
 
     G = np.asarray(sheet, dtype=float)
-    if G.ndim != 3 or G.shape[2] != 3 or min(G.shape[:2]) < 3:
-        raise ValueError(
-            f"sheet must be an (nu, nv, 3) grid with nu, nv >= 3; got "
-            f"shape {G.shape}")
-    nu, nv = G.shape[:2]
-    if mid_level and (nu % 2 == 0 or nv % 2 == 0):
-        raise ValueError(
-            f"mid_level=True needs ODD grid dimensions so the 2:1 "
-            f"subsample of the band grid exists; got {nu} x {nv}.")
-    m = int(margin_rings)
-    if m < 1:
-        raise ValueError(
-            "margin_rings must be >= 1: the split cannot reach the band "
-            "rim (the tip rule), and the margin comes from extrapolated "
-            "surround — the requested fault is honoured either way.")
-    N = (_grid_normals(G) if normals is None
-         else np.asarray(normals, dtype=float))
-    if N.shape != G.shape:
-        raise ValueError(f"normals must match the sheet shape {G.shape}")
-    # The BAND grid: the fault continued m rings outward; normals extended
-    # by the same tangent continuation, then renormalised.
-    Gb = _extend_grid(G, m)
-    Nb = _extend_grid(N, m)
-    Nb = Nb / np.linalg.norm(Nb, axis=2)[..., None]
-    spacing = float(np.mean([
-        np.linalg.norm(np.diff(G, axis=0), axis=2).mean(),
-        np.linalg.norm(np.diff(G, axis=1), axis=2).mean()]))
+    if triangles is not None:
+        if split or mid_level or margin_rings != 0:
+            raise ValueError("triangles requires split=False, mid_level=False, margin_rings=0")
+        triangles, Gb, Nb = _triangle_ribbon_data(G, triangles, normals)
+        a, b, c = G[triangles].transpose(1, 0, 2)
+        spacing = float(np.linalg.norm(np.vstack((b - a, c - b, a - c)), axis=1).mean())
+    else:
+        if G.ndim != 3 or G.shape[2] != 3 or min(G.shape[:2]) < 3:
+            raise ValueError(
+                f"sheet must be an (nu, nv, 3) grid with nu, nv >= 3; got "
+                f"shape {G.shape}")
+        nu, nv = G.shape[:2]
+        if mid_level and (nu % 2 == 0 or nv % 2 == 0):
+            raise ValueError(
+                f"mid_level=True needs ODD grid dimensions so the 2:1 "
+                f"subsample of the band grid exists; got {nu} x {nv}.")
+        m = int(margin_rings)
+        if m < 1:
+            raise ValueError(
+                "margin_rings must be >= 1: the split cannot reach the band "
+                "rim (the tip rule), and the margin comes from extrapolated "
+                "surround — the requested fault is honoured either way.")
+        N = (_grid_normals(G) if normals is None
+             else np.asarray(normals, dtype=float))
+        if N.shape != G.shape:
+            raise ValueError(f"normals must match the sheet shape {G.shape}")
+        # The BAND grid: the fault continued m rings outward; normals extended
+        # by the same tangent continuation, then renormalised.
+        Gb = _extend_grid(G, m)
+        Nb = _extend_grid(N, m)
+        Nb = Nb / np.linalg.norm(Nb, axis=2)[..., None]
+        spacing = float(np.mean([
+            np.linalg.norm(np.diff(G, axis=0), axis=2).mean(),
+            np.linalg.norm(np.diff(G, axis=1), axis=2).mean()]))
 
     dm_fine, info_f = place_thin_volume(
         base_mesh.dm, [(Gb, Nb)], width, label=band_label,
         label_value=band_value, clearance=clearance, size=spacing,
-        mesher="ladder", verbose=verbose)
-    n_slit = _label_mid_surface(dm_fine, G, label, label_value)
+        mesher="ladder", verbose=verbose, triangles=triangles)
+    n_slit = _label_mid_surface(dm_fine, G, label, label_value, triangles)
 
     members = {b.name: b.value for b in base_mesh.boundaries}
     members[label] = int(label_value)
@@ -9737,17 +9798,20 @@ def place_fault_ribbon(base_mesh, sheet, width, *, normals=None,
             boundaries=base_mesh.boundaries, verbose=False)
         n_mid = mid.dm.getHeightStratum(0)[1]
 
-    # The FAULT FOOTPRINT mask (the honoured-paint rule): band cells
-    # whose nearest extended-grid node is a USER grid point — what a
-    # volumetric rheology or fac_zone key should use, never the whole
-    # band (the margin is extrapolated surround).
-    nu_b, nv_b = Gb.shape[:2]
-    ii, jj = np.meshgrid(np.arange(nu_b), np.arange(nv_b), indexing="ij")
-    is_user = ((ii >= m) & (ii < nu_b - m)
-               & (jj >= m) & (jj < nv_b - m)).ravel()
-    footprint = _footprint_from_samples(
-        mesh.dm, mesh.cells_labelled(band_label, band_value),
-        Gb.reshape(-1, 3), is_user)
+    if triangles is not None:
+        footprint = mesh.cells_labelled(band_label, band_value)
+    else:
+        # The FAULT FOOTPRINT mask (the honoured-paint rule): band cells
+        # whose nearest extended-grid node is a USER grid point — what a
+        # volumetric rheology or fac_zone key should use, never the whole
+        # band (the margin is extrapolated surround).
+        nu_b, nv_b = Gb.shape[:2]
+        ii, jj = np.meshgrid(np.arange(nu_b), np.arange(nv_b), indexing="ij")
+        is_user = ((ii >= m) & (ii < nu_b - m)
+                   & (jj >= m) & (jj < nv_b - m)).ravel()
+        footprint = _footprint_from_samples(
+            mesh.dm, mesh.cells_labelled(band_label, band_value),
+            Gb.reshape(-1, 3), is_user)
 
     info = {"n_slit_faces": int(n_slit),
             "n_cells": int(mesh.dm.getHeightStratum(0)[1]),
