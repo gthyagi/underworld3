@@ -10409,6 +10409,34 @@ class Mesh(Stateful, uw_object):
             _hand_on_fault_records(child, self, *earlier)
         return child
 
+    def improve_mesh_quality(self, min_scaled_jacobian=0.01, *, verbose=False):
+        """Repair low-quality tetrahedra without moving existing vertices.
+
+        Parameters
+        ----------
+        min_scaled_jacobian : float
+            Target minimum corner scaled Jacobian for positively oriented
+            tetrahedra. Only replacements entirely above the target are accepted.
+        verbose : bool
+            Report mesh hierarchy construction.
+
+        Returns
+        -------
+        Mesh
+            A child mesh, or this mesh if no improvement was possible.
+            Call before creating solution fields. Existing fields stay on the parent.
+
+        Notes
+        -----
+        Local edge removal and interior point insertion keep labelled surfaces,
+        region boundaries and exterior triangles fixed. Patches touching a
+        partition seam are skipped. This is a best-effort repair, so inspect
+        the resulting quality before solving.
+        """
+        from underworld3.utilities.tetrahedral_quality import _improve
+
+        return _improve(self, min_scaled_jacobian, verbose)
+
     def add_conforming_sheet(self, points, triangles, name, *,
                              clearance=0.6, setback=0.0, size=None,
                              verbose=False, mg_coarsening_ratio=2.0):

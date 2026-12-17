@@ -1,0 +1,261 @@
+"""Local quality repair for labelled tetrahedral meshes."""
+
+from collections import Counter, defaultdict
+from itertools import combinations
+
+import numpy as np
+from scipy.optimize import linprog
+from mpi4py import MPI
+
+from underworld3.utilities import place_surface as ps
+from underworld3.utilities.reconnect import _TOPOLOGY_LABELS
+
+
+def _faces(cell):
+    return combinations(sorted(cell), 3)
+
+
+def _edges(cell):
+    return combinations(sorted(cell), 2)
+
+
+def _metrics(p):
+    """Unsigned six-volume and the minimum corner scaled Jacobian magnitude."""
+    a, b, c = (p[:, 1:] - p[:, :1]).transpose(1, 0, 2)
+    volume = abs(np.sum(a * np.cross(b, c), axis=1))
+    ab, ac, ad, bc, bd, cd = [np.linalg.norm(e, axis=1) for e in (a, b, c, b - a, c - a, c - b)]
+    product = np.maximum.reduce([ab * ac * ad, ab * bc * bd, ac * bc * cd, ad * bd * cd])
+    return volume, np.sqrt(2) * volume / product
+
+
+def _interior_point(x, shell, opposite):
+    """Maximise the distance to the inward half-spaces of a star-shaped cavity."""
+    origin = x[shell[0][0]]
+    p = x[np.asarray(shell)] - origin
+    scale = np.max(abs(p))
+    a, b, c = (p / scale).transpose(1, 0, 2)
+    normals = np.cross(b - a, c - a)
+    normals /= np.linalg.norm(normals, axis=1)[:, None]
+    inward = np.sum(normals * ((x[opposite] - origin) / scale - a), axis=1)
+    normals *= np.sign(inward)[:, None]
+    result = linprog(
+        [0, 0, 0, -1],
+        A_ub=np.c_[-normals, np.ones(len(shell))],
+        b_ub=-np.sum(a * normals, axis=1),
+        bounds=(None, None),
+    )
+    if result.success and result.x[3] > 0:
+        return origin + scale * result.x[:3]
+    return None
+
+
+class _Patch:
+    """Mutable adjacency for the stars of the original low-quality vertices."""
+
+    def __init__(self, dm, x, cells, targets, threshold):
+        self.dm = dm
+        self.threshold = threshold
+        self.labels = [
+            dm.getLabel(name)
+            for name in (dm.getLabelName(i) for i in range(dm.getNumLabels()))
+            if name not in _TOPOLOGY_LABELS
+        ]
+        self.v0 = dm.getDepthStratum(0)[0]
+        self.c0 = dm.getHeightStratum(0)[0]
+        self.shared = ps._shared_point_flags(dm)[self.v0 - dm.getChart()[0] :][: len(x)]
+        self.nv = len(x)
+        self.nc = len(cells)
+        self.x = np.empty((len(x) + len(targets) + 1, 3))
+        self.x[: len(x)] = x
+        self.next_vertex = len(x)
+        self.next_cell = len(cells)
+        self.cells = {}
+        self.faces = defaultdict(set)
+        self.edges = defaultdict(set)
+        self.regions = {}
+        self.removed = []
+        self.protected = {}
+        incident = np.isin(cells, np.unique(cells[targets])).any(axis=1)
+        for i in np.flatnonzero(incident):
+            self.add(i, tuple(cells[i]))
+        for i in reversed(targets):
+            if i in self.cells:
+                self.repair(i)
+        # A neighbouring repair can expose a new admissible edge ring.
+        pending = set(targets).intersection(self.cells)
+        while pending:
+            for i in sorted(pending, reverse=True):
+                if i in self.cells:
+                    self.repair(i)
+            remaining = pending.intersection(self.cells)
+            if len(remaining) == len(pending):
+                break
+            pending = remaining
+
+    def add(self, i, cell):
+        self.cells[i] = cell
+        for face in _faces(cell):
+            self.faces[face].add(i)
+        for edge in _edges(cell):
+            self.edges[edge].add(i)
+
+    def region(self, i):
+        if i not in self.regions:
+            self.regions[i] = tuple(label.getValue(self.c0 + int(i)) for label in self.labels)
+        return self.regions[i]
+
+    def labelled(self, vertices):
+        if max(vertices) >= self.nv:
+            return False
+        if vertices not in self.protected:
+            joined = self.dm.getFullJoin([int(v + self.v0) for v in vertices])
+            self.protected[vertices] = any(
+                label.getValue(int(q)) >= 0 for q in joined for label in self.labels
+            )
+        return self.protected[vertices]
+
+    def replace(self, old, shell, new, point=None):
+        """Accept only a complete, volume-conserving fill without hidden vertices."""
+        if point is not None:
+            self.x[self.next_vertex] = point
+        old_cells = [self.cells[i] for i in old]
+        if {v for cell in old_cells for v in cell} != {v for f in shell for v in f}:
+            return False
+        boundary = Counter(e for f in shell for e in _edges(f))
+        if any(n != 2 for n in boundary.values()) or ps._pinched_shell_vertices(
+            list(enumerate(shell))
+        ):
+            return False
+        interior = {e for cell in old_cells for e in _edges(cell)} - boundary.keys()
+        if any(self.labelled(e) for e in interior):
+            return False
+        volume, quality = _metrics(self.x[np.asarray(new)])
+        previous = _metrics(self.x[np.asarray(old_cells)])[0].sum()
+        if not np.all(quality > self.threshold) or abs(volume.sum() - previous) > 1e-10 * previous:
+            return False
+        region = self.region(next(iter(old)))
+        for i in old:
+            cell = self.cells.pop(i)
+            for f in _faces(cell):
+                self.faces[f].remove(i)
+            for e in _edges(cell):
+                self.edges[e].remove(i)
+            if i < self.nc:
+                self.removed.append(i)
+        for cell in new:
+            self.add(self.next_cell, cell)
+            self.regions[self.next_cell] = region
+            self.next_cell += 1
+        if point is not None:
+            self.next_vertex += 1
+        return True
+
+    def repair(self, i):
+        """Replace a three-cell ring directly or cone a small cavity to a new point."""
+        layer = []
+        for edge in _edges(self.cells[i]):
+            ring = self.edges[edge]
+            if self.labelled(edge) or len(ring) < 3:
+                continue
+            # Open fans touch the exterior. Every radial face must be paired.
+            radial = {f for j in ring for f in _faces(self.cells[j]) if set(edge) <= set(f)}
+            if any(len(self.faces[f]) != 2 or self.labelled(f) for f in radial):
+                continue
+            layer.append(set(ring))
+        seen = set()
+        # Limit each local search to three additional face neighbours.
+        for depth in range(4):
+            following = []
+            for old in layer:
+                key = frozenset(old)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if any(self.region(j) != self.region(i) for j in old):
+                    continue
+                vertices = {v for j in old for v in self.cells[j]}
+                if any(self.shared[v] for v in vertices if v < self.nv):
+                    continue
+                counts = Counter(f for j in sorted(old) for f in _faces(self.cells[j]))
+                if any(self.labelled(f) for f, n in counts.items() if n == 2):
+                    continue
+                shell = [f for f, n in counts.items() if n == 1]
+                if depth == 0 and len(old) == 3:
+                    axis = set.intersection(*(set(self.cells[j]) for j in old))
+                    triangle = tuple(sorted(vertices - axis))
+                    if len(axis) == 2 and len(triangle) == 3 and not self.faces[triangle]:
+                        joined = (
+                            self.dm.getFullJoin([int(v + self.v0) for v in triangle])
+                            if max(triangle) < self.nv
+                            else []
+                        )
+                        if not len(joined) and self.replace(
+                            old, shell, [(v, *triangle) for v in sorted(axis)]
+                        ):
+                            return
+                opposite = []
+                for f in shell:
+                    j = next(iter(self.faces[f] & old))
+                    opposite.append(next(iter(set(self.cells[j]) - set(f))))
+                point = _interior_point(self.x, shell, opposite)
+                if point is not None and self.replace(
+                    old, shell, [(*f, self.next_vertex) for f in shell], point
+                ):
+                    return
+                if depth < 3:
+                    for f in shell:
+                        if not self.labelled(f):
+                            following.extend(old | {j} for j in self.faces[f] - old)
+            layer = following
+
+
+def _improve(mesh, threshold, verbose):
+    from underworld3.utilities.fault_split import (
+        _track_fault_records,
+        _carried_fault_records,
+        _hand_on_fault_records,
+    )
+
+    if mesh.dim != 3 or not mesh.dm.isSimplex() or mesh.dm.getCoordinateDim() != 3:
+        raise ValueError("Quality repair requires a volume mesh of tetrahedra.")
+    if not 0 < threshold < 1:
+        raise ValueError("min_scaled_jacobian must be between zero and one.")
+    dm, tracked = _track_fault_records(mesh)
+    comm = dm.comm.tompi4py()
+    cells = ps._tet_vertices(dm)
+    x = ps._coords(dm)[: dm.getDepthStratum(0)[1] - dm.getDepthStratum(0)[0]]
+    quality = np.empty(len(cells))
+    for start in range(0, len(cells), 65536):
+        block = slice(start, start + 65536)
+        quality[block] = _metrics(x[cells[block]])[1]
+    targets = np.flatnonzero(quality < threshold)
+    if not comm.allreduce(len(targets), op=MPI.SUM):
+        return mesh
+    failure = None
+    try:
+        patch = _Patch(dm, x, cells, targets, threshold)
+    except Exception as exc:
+        # A rank-local failure must reach peers before the collective rebuild.
+        failure = str(exc)
+    for error in comm.allgather(failure):
+        if error is not None:
+            raise RuntimeError(f"Quality repair failed before rebuild: {error}")
+    if not comm.allreduce(len(patch.removed), op=MPI.SUM):
+        return mesh
+    created = [j for j in patch.cells if j >= len(cells)]
+    made = np.array([patch.cells[j] for j in created], dtype=np.int64).reshape(-1, 4)
+    made[made >= len(x)] = len(x) - made[made >= len(x)] - 1
+    placed = patch.x[len(x) : patch.next_vertex]
+    new, _, _ = ps._rebuild_sewn(dm, patch.removed, [], made, placed)
+    first = len(cells) - len(patch.removed)
+    for row, j in enumerate(created, first):
+        for label, val in zip(patch.labels, patch.region(j)):
+            if val >= 0:
+                new.setLabelValue(label.getName(), row, int(val))
+    records = None if tracked is None else _carried_fault_records(new, tracked, [])
+    child = mesh._adopt_cut_child(
+        new, mesh.boundaries, getattr(mesh, "_surface_info", {}), 2.0, verbose
+    )
+    if records is not None:
+        _hand_on_fault_records(child, mesh, *records)
+    return child
