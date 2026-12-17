@@ -3036,7 +3036,7 @@ def _attach_uninterp_vertex_sf(new, dm, v_old_to_compact, nc_new, nroots,
 
 
 def _rebuild_sewn(dm, drop_cell_ids, victim_ids, made_cells, placed,
-                  shared_rows=()):
+                  shared_rows=(), *, vertex_coords=None):
     """Rebuild the local chart with cells replaced; every rank, collectively.
 
     The uninterpolated-cells + ``DMPlexInterpolate`` pattern (taken from
@@ -3092,9 +3092,10 @@ def _rebuild_sewn(dm, drop_cell_ids, victim_ids, made_cells, placed,
     # the first Stokes solve on the sewn mesh never converged, while
     # every abs()-based volume gate stayed green). Read the convention off
     # the mesh's own cells, never assume it.
+    # Orient the fill with the same coordinates that will be written.
+    X = _coords(dm)[:nv_old] if vertex_coords is None else vertex_coords
     made_cells = np.asarray(made_cells, dtype=np.int64).reshape(-1, nvc)
     if len(made_cells) and len(kept):
-        X_old = _coords(dm)[:nv_old]
 
         if dim == 3:
             def signed(P):
@@ -3107,10 +3108,10 @@ def _rebuild_sewn(dm, drop_cell_ids, victim_ids, made_cells, placed,
                              - (P[1][1] - P[0][1]) * (P[2][0] - P[0][0]))
             flip = np.array([0, 2, 1])
 
-        ref_sign = np.sign(signed(X_old[kept[0]]))
+        ref_sign = np.sign(signed(X[kept[0]]))
 
         def xyz_of(x):
-            return placed[-int(x) - 1] if x < 0 else X_old[int(x)]
+            return placed[-int(x) - 1] if x < 0 else X[int(x)]
 
         made_cells = made_cells.copy()
         for j, cell in enumerate(made_cells):
@@ -3154,7 +3155,6 @@ def _rebuild_sewn(dm, drop_cell_ids, victim_ids, made_cells, placed,
             "rebuild internal: DMPlexInterpolate moved the cell or "
             "vertex numbering the point-map arithmetic relies on.")
 
-    X = _coords(dm)[:nv_old]
     coords_new = np.vstack([X[keep_vertex], placed]) if len(placed) \
         else X[keep_vertex]
     reconnect._write_coordinates(new, dm.getCoordinateDim(), (vS2, vE2),

@@ -211,3 +211,24 @@ def test_ribbon_steiner_quality_floors():
     safe = np.array([1, 0, 0, 0, 1, 1])
     np.testing.assert_array_equal(np.cumsum(bounds - rows @ unsafe), [0, -1, 0])
     np.testing.assert_array_equal(np.cumsum(bounds - rows @ safe), [0, 0, 0])
+
+
+@pytest.mark.tier_b
+def test_reuse_cavity_vertices():
+    """Split a unit tetrahedron at interior centroids without losing volume."""
+    from underworld3.utilities.tetrahedral_quality import _metrics, _reuse_vertices
+
+    x = np.zeros((7, 3))
+    x[1:4] = np.eye(3)
+    original = x.copy()
+    cells = [(0, 1, 2, 3)]
+    assert _reuse_vertices(x, cells, [4], 0.9) is None
+    np.testing.assert_array_equal(x, original)
+    new = _reuse_vertices(x, cells, [4, 5, 6], 0.01)
+    np.testing.assert_array_equal(x[:4], original[:4])
+    np.testing.assert_array_equal(np.unique(new), np.arange(7))
+    np.testing.assert_allclose(x[4], 0.25)
+    volume, q = _metrics(x[np.asarray(new)])
+    assert len(new) == 10
+    assert q.min() > 0.01
+    np.testing.assert_allclose(volume.sum(), 1.0)

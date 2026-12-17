@@ -155,11 +155,34 @@ def _subdivide_ribbon(x, cells, threshold, *, interior=()):
     return new
 
 
+def _reuse_vertices(x, cells, vertices, threshold):
+    """Place enclosed free nodes at centroids with the best worst-child quality."""
+    result = list(cells)
+    saved = x[vertices].copy()
+    faces = list(combinations(range(4), 3))
+    for vertex in vertices:
+        parents = np.asarray(result)
+        centres = x[parents].mean(axis=1)
+        triangles = parents[:, faces]
+        points = np.broadcast_to(centres[:, None, None, :], (len(parents), 4, 1, 3))
+        children = np.concatenate((x[triangles], points), axis=2)
+        _, q = _metrics(children.reshape(-1, 4, 3))
+        worst = q.reshape(-1, 4).min(axis=1)
+        best = worst.argmax()
+        if not worst[best] > threshold:
+            x[vertices] = saved
+            return None
+        x[vertex] = centres[best]
+        result.pop(best)
+        result.extend((*face, vertex) for face in triangles[best])
+    return result
+
+
 class _Patch:
     """Mutable adjacency for the stars of the original low-quality vertices."""
 
     def __init__(self, dm, x, cells, targets, threshold, ribbon=None, steiner=False,
-                 face_insertion=False):
+                 face_insertion=False, reusable=None):
         self.dm = dm
         self.threshold = threshold
         self.labels = [
@@ -183,6 +206,10 @@ class _Patch:
         self.removed = []
         self.protected = {}
         incident = np.isin(cells, np.unique(cells[targets])).any(axis=1)
+        self.reusable = reusable
+        if reusable is not None:
+            incident = np.isin(cells, np.unique(cells[incident])).any(axis=1)
+            self.incidence = np.bincount(cells.ravel(), minlength=len(x))
         for i in np.flatnonzero(incident):
             self.add(i, tuple(cells[i]))
         if face_insertion:
@@ -303,8 +330,18 @@ class _Patch:
         if point is not None:
             self.x[self.next_vertex] = point
         old_cells = [self.cells[i] for i in old]
-        if {v for cell in old_cells for v in cell} != {v for f in shell for v in f}:
-            return False
+        enclosed = sorted({v for cell in old_cells for v in cell} - {v for f in shell for v in f})
+        if enclosed:
+            if self.reusable is None or point is None:
+                return False
+            # Require complete stars, including cells outside the search patch.
+            for v in enclosed:
+                if v >= self.nv or not self.reusable[v] or self.labelled((v,)):
+                    return False
+                if sum(v in cell for cell in old_cells) != self.incidence[v]:
+                    return False
+                if any(v in cell for j, cell in self.cells.items() if j not in old):
+                    return False
         boundary = Counter(e for f in shell for e in _edges(f))
         if any(n != 2 for n in boundary.values()) or ps._pinched_shell_vertices(
             list(enumerate(shell))
@@ -317,6 +354,10 @@ class _Patch:
         previous = _metrics(self.x[np.asarray(old_cells)])[0].sum()
         if not np.all(quality > self.threshold) or abs(volume.sum() - previous) > 1e-10 * previous:
             return False
+        if enclosed:
+            new = _reuse_vertices(self.x, new, enclosed, self.threshold)
+            if new is None:
+                return False
         self.commit(old, new)
         if point is not None:
             self.next_vertex += 1
@@ -460,17 +501,18 @@ class _Patch:
 
 def _improve_exterior(mesh, label, value, threshold, verbose):
     """Alternate face insertion with a fixed-vertex search, then smooth free nodes."""
-    for stage in ("insert", "reconnect", "insert", "smooth"):
+    for stage in ("insert", "reconnect", "insert", "smooth", "reuse"):
         protected = mesh.cells_labelled(label, value)
         if not mesh.dm.comm.tompi4py().allreduce(int(protected.any()), op=MPI.MAX):
             raise ValueError(f"No cells carry the requested ribbon label {label!r} ({value})")
         mesh = _improve(mesh, threshold, verbose, smooth=stage == "smooth",
-                        ribbon=~protected, face_insertion=stage == "insert")
+                        ribbon=~protected, face_insertion=stage in ("insert", "reuse"),
+                        reuse=stage == "reuse")
     return mesh
 
 
 def _improve(mesh, threshold, verbose, smooth, ribbon=None, steiner=False,
-             face_insertion=False):
+             face_insertion=False, reuse=False):
     from underworld3.utilities.tetrahedral_smoothing import _fixed_vertices, _smooth
     from underworld3.utilities.fault_split import (
         _track_fault_records,
@@ -495,8 +537,8 @@ def _improve(mesh, threshold, verbose, smooth, ribbon=None, steiner=False,
         targets = targets[ribbon[targets]]
     if not comm.allreduce(len(targets), op=MPI.SUM):
         return mesh
-    fixed = _fixed_vertices(dm, len(x)) if smooth else None
-    if smooth and ribbon is not None:
+    fixed = _fixed_vertices(dm, len(x)) if smooth or reuse else None
+    if fixed is not None and ribbon is not None:
         # Also protect any unlabelled vertices inside the excluded region.
         fixed[cells[~ribbon].ravel()] = True
     original = x
@@ -511,7 +553,8 @@ def _improve(mesh, threshold, verbose, smooth, ribbon=None, steiner=False,
         # Edge rings cannot cross a region label. Only the fixed connectivity
         # search needs a subdivision mask after the target cells are selected.
         patch = _Patch(dm, x, cells, targets, threshold,
-                       None if smooth else ribbon, steiner, face_insertion)
+                       None if smooth else ribbon, steiner, face_insertion,
+                       reusable=~fixed if reuse else None)
     except Exception as exc:
         # A rank-local failure must reach peers before the collective rebuild.
         failure = str(exc)
@@ -524,10 +567,11 @@ def _improve(mesh, threshold, verbose, smooth, ribbon=None, steiner=False,
     made = np.array([patch.cells[j] for j in created], dtype=np.int64).reshape(-1, 4)
     made[made >= len(x)] = len(x) - made[made >= len(x)] - 1
     placed = patch.x[len(x) : patch.next_vertex]
-    new, _, _ = ps._rebuild_sewn(dm, patch.removed, [], made, placed)
+    new, _, _ = ps._rebuild_sewn(dm, patch.removed, [], made, placed,
+                                  vertex_coords=patch.x[:len(x)])
     # All original vertices retain their local order in the rebuilt chart.
     coords = new.getCoordinatesLocal()
-    coords.array.reshape(-1, 3)[:len(x)] = x
+    coords.array.reshape(-1, 3)[:len(x)] = patch.x[:len(x)]
     new.setCoordinatesLocal(coords)
     first = len(cells) - len(patch.removed)
     for row, j in enumerate(created, first):
