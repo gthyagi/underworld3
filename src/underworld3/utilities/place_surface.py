@@ -3280,7 +3280,7 @@ def _validity_and_orientation_gates(new, comm):
 
 def place_sheet(dm, points, triangles, label=CUT_LABEL, label_value=1,
                 clearance=0.6, verbose=False, *, setback=0.0, size=None,
-                split_faults_are_interior=False):
+                split_faults_are_interior=False, fixed_wall=False):
     """Embed a triangulated sheet in a 3-D mesh by placing its points.
 
     The 3-D form of :func:`place_along_lines`: the sheet's points become mesh
@@ -3326,6 +3326,10 @@ def place_sheet(dm, points, triangles, label=CUT_LABEL, label_value=1,
         sheet.
     verbose : bool
         Report the counts.
+    fixed_wall : bool, keyword-only
+        Include exterior triangles in the closed fill boundary when a
+        strictly interior sheet lies close to the wall. Preserve their
+        vertices, connectivity and labels. Outcrops are incompatible.
     setback : float, keyword-only
         Stop the sheet this far INSIDE the boundary instead of
         outcropping: the clip runs against the boundary offset inward, so
@@ -3503,7 +3507,10 @@ def place_sheet(dm, points, triangles, label=CUT_LABEL, label_value=1,
     fill = None
     if comm.rank == target:
         try:
-            deletable = near = None
+            if fixed_wall and chain is not None:
+                raise ValueError("fixed_wall requires an interior sheet without an outcrop")
+            deletable = None
+            near = on_wall if fixed_wall else None
             dom_region = dom_planes = None
             if chain is not None:
                 chain_edges = np.column_stack([chain[:-1], chain[1:]])
@@ -3519,6 +3526,11 @@ def place_sheet(dm, points, triangles, label=CUT_LABEL, label_value=1,
                     held_cells, h_vertex, on_wall, shared,
                     open_deletable=deletable, open_near=near,
                     extra_victims=extra_victims)
+                if fixed_wall:
+                    # Reuse the exact boundary facets as part of the closed
+                    # shell. No wall vertex is deletable or needs a new label.
+                    shell.extend(cap_faces)
+                    cap_faces = []
                 # The gather's contract, asserted: nothing the surgery
                 # touches is shared. A violation is a marking defect and
                 # must be loud.

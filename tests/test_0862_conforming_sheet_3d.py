@@ -186,3 +186,32 @@ def test_a_solver_consumes_the_cut_mesh():
     vals = np.asarray(u.data[:, 0])
     assert np.isfinite(vals).all()
     assert 0.0 <= vals.min() and vals.max() <= 1.0 + 1e-8
+
+
+def test_shallow_sheet_keeps_exterior_faces():
+    """An interior sheet can share a cavity wall with the free surface."""
+    base = _box(refinement=0)
+    pts, tris = _sheet((0.5, 0.5, 0.975), tilt=0.0)
+    with pytest.raises(RuntimeError, match="cavity reached the domain wall"):
+        base.add_conforming_sheet(pts, tris, "Fault")
+    child = base.add_conforming_sheet(pts, tris, "Fault", fixed_wall=True)
+    assert child.dm.getStratumSize("Fault", child.boundaries.Fault.value) == len(tris)
+
+    def facets(mesh, side):
+        dm = mesh.dm
+        start, end = dm.getHeightStratum(1)
+        v0, v1 = dm.getDepthStratum(0)
+        xyz = mesh.X.coords
+        ids = dm.getStratumIS(side, mesh.boundaries[side].value)
+        triangles = set()
+        for face in ids.getIndices():
+            if start <= face < end:
+                assert dm.getSupportSize(face) == 1
+                closure = dm.getTransitiveClosure(face)[0]
+                vertices = closure[(closure >= v0) & (closure < v1)] - v0
+                triangles.add(tuple(sorted(map(tuple, xyz[vertices]))))
+        return triangles
+
+    for side in ("Bottom", "Top", "Left", "Right", "Front", "Back"):
+        before = facets(base, side)
+        assert before and before == facets(child, side)

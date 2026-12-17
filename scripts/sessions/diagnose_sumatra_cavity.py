@@ -11,11 +11,13 @@ from petsc4py import PETSc
 
 # Run from the mesh project, or set SUMATRA_MESH_ROOT to its directory.
 root = Path(os.environ.get("SUMATRA_MESH_ROOT", Path.cwd())).expanduser()
-source = Path(os.environ.get("SUMATRA_MESH_DIR", root / "output/sumatra_slab2_mesh")).expanduser()
+source = Path(os.environ.get("SUMATRA_MESH_DIR", root / "output/sumatra_global_0.25deg")).expanduser()
 out = root / "output/sumatra_cavity" / source.name
 if not all((source / file).is_file() for file in ("refined.vtu", "slab.vtk")):
     raise FileNotFoundError(f"Generate refined.vtu and slab.vtk in {source} first.")
 out.mkdir(parents=True, exist_ok=True)
+# Match the coarse test mesh. Legacy and native-resolution runs require clearance.
+fixed_wall = source.name.endswith("_0.25deg")
 R = 6371.0
 
 # %% Undo VTK's tetrahedron ordering and check that IDs survive the round trip.
@@ -82,7 +84,8 @@ def diagnose(clearance):
         for helper in (ps._pinched_shell_vertices, ps._enclosed_kept_cells):
             mon.set_local_events(tool, helper.__code__, mon.events.PY_RETURN)
         ps._carve_cavity_3d(dm, xyz, cells, slab.points, slab.regular_faces,
-                            clearance, set(), h, wall, shared)
+                            clearance, set(), h, wall, shared,
+                            open_near=wall if fixed_wall else None)
     finally:
         mon.set_local_events(tool, close.__code__, 0)
         for helper in (ps._pinched_shell_vertices, ps._enclosed_kept_cells):

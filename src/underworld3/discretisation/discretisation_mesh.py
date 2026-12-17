@@ -10441,7 +10441,7 @@ class Mesh(Stateful, uw_object):
         return _improve(self, min_scaled_jacobian, verbose, smooth)
 
     def add_conforming_sheet(self, points, triangles, name, *,
-                             clearance=0.6, setback=0.0, size=None,
+                             clearance=0.6, setback=0.0, size=None, fixed_wall=False,
                              verbose=False, mg_coarsening_ratio=2.0):
         r"""Add a triangulated sheet that the mesh conforms to (3-D).
 
@@ -10481,6 +10481,10 @@ class Mesh(Stateful, uw_object):
             Becomes a boundary of the returned mesh, so a solver can
             resolve the facets by name and :meth:`cells_supporting`
             marks the fault zone.
+        fixed_wall : bool
+            Allow an interior sheet's cavity to reach the exterior by keeping
+            the existing wall triangles as constraints during the fill.
+            Requires a sheet with no outcrop.
         clearance, setback, size, verbose
             Passed through to :func:`place_sheet`.
         mg_coarsening_ratio : float
@@ -10529,7 +10533,7 @@ class Mesh(Stateful, uw_object):
         cut_dm, info = place_sheet(
             dm, points, triangles, label=name,
             label_value=boundaries[name].value, clearance=clearance,
-            verbose=verbose, setback=setback, size=size,
+            verbose=verbose, setback=setback, size=size, fixed_wall=fixed_wall,
             split_faults_are_interior=tracked is not None)
         earlier = (None if tracked is None
                    else _carried_fault_records(cut_dm, tracked, [name]))
