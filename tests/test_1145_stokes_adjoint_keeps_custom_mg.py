@@ -6,14 +6,14 @@ solves with the same KSP, and the switch resets the preconditioner: the fieldspl
 rebuilt the velocity block as a one-level multigrid, with no coarse correction and no
 FAC smoother. On a split fault box the adjoint took 23 velocity iterations at np 1 and
 29 at np 2, against the forward's 4; a forward solve after it took 4 again, so only
-the adjoint lost the hierarchy (hyperion, development ba3fc23e). The adjoint still
+the adjoint lost the hierarchy (a Linux workstation, development ba3fc23e). The adjoint still
 converged, so the cost is iterations, and they grow with the resolution where the
 FAC patch matters.
 
 The injection goes in before the adjoint assembles its tangent at the forward state.
 The install assembles at a zero vector to reach the fieldsplit; done after the state's
 assembly, it left a nonlinear adjoint solving with the tangent at u = 0, wrong by 12
-to 75 % in the velocity and reported converged (hyperion's review of the first fix).
+to 75 % in the velocity and reported converged (a review of the first fix).
 The nonlinear cases below check the multiplier against a dense solve of K^T mu = b
 with K the consistent tangent at the forward state.
 """
@@ -24,7 +24,10 @@ import sympy
 import underworld3 as uw
 from underworld3.utilities import custom_mg
 
-pytestmark = [pytest.mark.level_2, pytest.mark.tier_b]
+# the fault is left a traction-free crack on purpose: the test is about the
+# custom multigrid, and a law would change its baselines
+pytestmark = [pytest.mark.level_2, pytest.mark.tier_b,
+              pytest.mark.filterwarnings("ignore:split fault")]
 
 
 def _velocity_pc(stokes):
@@ -128,17 +131,20 @@ def _dense_copy(M):
 def _dense_adjoint_error(stokes):
     """The adjoint's multiplier against a dense solve of K^T mu = b, K the consistent
     tangent at the forward state; the pressure constant removed where it is free."""
-    gvec = stokes.dm.getGlobalVec()
+    # The tangent switch may rebuild the DM and SNES, so the vector is taken from the
+    # DM it leaves and given back before the switch is undone, as adjoint_solve does.
+    tangent = stokes._consistent_tangent_for_adjoint()
+    dm = stokes.dm
+    gvec = dm.getGlobalVec()
     gvec.set(0.0)
     stokes._gather_fields_to_global(gvec)
-    tangent = stokes._consistent_tangent_for_adjoint()
     J, P = stokes.snes.getJacobian()[:2]
     alpha = stokes._newton_alpha_for_adjoint()
     stokes.snes.computeJacobian(gvec, J, P)
     stokes._restore_newton_alpha(alpha)
     K = _dense_copy(J)
+    dm.restoreGlobalVec(gvec)
     stokes._restore_tangent(tangent)
-    stokes.dm.restoreGlobalVec(gvec)
     pressure = np.asarray(stokes._subdict["pressure"][0].getIndices())
     b = np.random.default_rng(1145).standard_normal(K.shape[0])
     if stokes.petsc_use_pressure_nullspace:

@@ -39,6 +39,7 @@ same topic are reference or historical material subordinate to the governing doc
 | Rotated free-slip & wall-normal datum | [subsystems/rotated-freeslip.md](subsystems/rotated-freeslip.md) |
 | Thin sheet (plane stress, sphere, faults) | [subsystems/thin-sheet.md](subsystems/thin-sheet.md) |
 | Fault multigrid (split-level hierarchy, parallel pairing) | [subsystems/fault-split-multigrid.md](subsystems/fault-split-multigrid.md) |
+| Coupled fields & multipliers in the Stokes split | [subsystems/saddle-point-field-groups.md](subsystems/saddle-point-field-groups.md) (design: [design/micromorphic-plasticity.md](design/micromorphic-plasticity.md)) |
 | Fault networks in parallel (placement, split, tail) | [design/fault-parallel-placement-2026-09.md](design/fault-parallel-placement-2026-09.md) (subsystem reference: [conforming-surfaces-and-fault-zones.md](subsystems/conforming-surfaces-and-fault-zones.md)) |
 | The add-on's partition in parallel (one partition for the add-on hierarchy) | [design/parallel-addon-distribution-2026-10.md](design/parallel-addon-distribution-2026-10.md) |
 | Analytic & benchmark solutions | [subsystems/analytic-solutions.md](subsystems/analytic-solutions.md) |
@@ -47,7 +48,8 @@ same topic are reference or historical material subordinate to the governing doc
 | Branching & releases | [guides/branching-strategy.md](guides/branching-strategy.md) |
 | Planning (GitHub Project, issues, discussions, wiki) | [guides/planning-on-github.md](guides/planning-on-github.md) |
 | Docstring format | NumPy/Sphinx with RST `:math:` — Charter §6 and the [Style Guide docstring section](UW3_Style_and_Patterns_Guide.md) |
-| Documentation file format | MyST Markdown (`.md`) for Sphinx — CLAUDE.md "Documentation Requests" section |
+| Identity, geometric search & tolerances | [UW3 Style Charter](UW3_STYLE_CHARTER.md) §12 |
+| Documentation file format | MyST Markdown (`.md`) for Sphinx — [Style Guide, Documentation Files](UW3_Style_and_Patterns_Guide.md#documentation-files) |
 
 ## Capability guides
 
@@ -189,6 +191,7 @@ guides/uw-line-diagrams
 :caption: Design Documents
 
 design/run-plan-and-transcript
+design/micromorphic-plasticity
 design/UNITS_SIMPLIFIED_DESIGN_2025-11
 design/ND_UNITS_BOUNDARY_CONTRACT
 design/WHY_UNITS_NOT_DIMENSIONALITY
@@ -243,6 +246,7 @@ subsystems/boundary-stress-and-projection-postprocessing
 subsystems/rotated-freeslip
 subsystems/thin-sheet
 subsystems/fault-split-multigrid
+subsystems/saddle-point-field-groups
 subsystems/petsc-jacobian-layout
 subsystems/constitutive-models
 subsystems/constitutive-models-theory

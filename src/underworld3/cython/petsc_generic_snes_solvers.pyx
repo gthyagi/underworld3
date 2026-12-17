@@ -57,6 +57,12 @@ from underworld3.function.expressions import unwrap_expression as _unwrap_expres
 
 _DEFAULT_KRYLOV_RESTART = 100
 
+# One extra volume field of a coupled Stokes system (SNES_Stokes_SaddlePt.
+# add_coupled_field): its weak-form residual (F0, F1) and the flux it adds to
+# the momentum equation.
+_CoupledField = collections.namedtuple(
+    "_CoupledField", ["field", "F0", "F1", "momentum_flux"])
+
 
 def _transpose_kernels(G0, G1, G2, G3, nc_test, nc_trial, dim):
     """The pointwise Jacobian kernels of the TRANSPOSED bilinear form.
@@ -264,6 +270,54 @@ def _public_names(cls):
                   if obj is cls and not name.startswith("SNES_"))
 
 
+_GUARD_EPS2 = sympy.Float(1.0e-36)
+
+
+def _guard_sqrts(e):
+    """``e`` with every fractional power of a non-constant base ``g`` replaced by the
+    same power of ``g + 1e-36``: differentiation-safe at a zero-argument state (a
+    strain-rate invariant at rest), and within one part in 1e24 of ``e`` at any
+    resolvable value. The predicate is ``_jit_graph.is_fractional_power`` (#841):
+    SymPy merges a power of the bare invariant into one that is not a half-integer
+    (``sqrt(g)**(1/3)`` is ``g**(1/6)``), so every non-integer exponent is guarded.
+    Used by :func:`_jacobian_unwrap` on the expanded route, and for the frozen
+    (Picard) source of the coupled-field rows."""
+    from underworld3.utilities._jit_graph import is_fractional_power
+
+    eps2 = _GUARD_EPS2
+    # every FRACTIONAL power (is_fractional_power): +1/2 (the invariant
+    # itself), -1/2 (its reciprocal in eta_pl = tau_y/(2 edot_II)), -3/2
+    # (their derivatives), and the powers SymPy merges them into — all
+    # singular in value or derivative at a zero-argument state.
+    # The same bottom-up rebuild as `e.replace(query, value)`, memoised on node
+    # identity: the unwrapped flux repeats its shared sub-expressions as the same
+    # object, and `replace` walked every occurrence (measured 16 s of a 108 s
+    # notch compile, #823).
+    memo = {}
+
+    def guard(n):
+        hit = memo.get(id(n))
+        if hit is not None:
+            return hit[1]
+        out = n
+        args = getattr(n, "args", None)
+        if args:
+            new_args = tuple(guard(a) for a in args)
+            if any(a is not b for a, b in zip(args, new_args)) and args != new_args:
+                out = n.func(*new_args)
+                # replace(simultaneous=True): a rebuild that collapses to one of
+                # the changed arguments is not matched again
+                if any(out == a and a != b for a, b in zip(args, new_args)):
+                    memo[id(n)] = (n, out)
+                    return out
+            if is_fractional_power(out):
+                out = sympy.Pow(out.args[0] + eps2, out.exp)
+        memo[id(n)] = (n, out)
+        return out
+
+    return guard(e)
+
+
 def _jacobian_unwrap(expr, route=None):
     r"""The Newton source of a residual flux. On the graph route (the default) each
     non-constant UWexpression is replaced by its GUARDED node
@@ -300,7 +354,9 @@ def _jacobian_unwrap(expr, route=None):
     half-integer (``sqrt(g)**(1/3)`` is ``g**(1/6)``), so the guard covers
     every non-integer exponent (#841).
     The RESIDUAL is never routed through here, and the frozen (Picard)
-    tangent never calls this function.
+    tangent of the Stokes rows never calls this function. (The frozen source of a
+    coupled-field row is guarded by :func:`_guard_sqrts` directly: see
+    ``_setup_pointwise_functions``.)
 
     See ``docs/developer/design/jit-shared-graph-codegen.md`` and
     ``docs/developer/design/jacobian-consistent-tangent.md``.
@@ -319,43 +375,6 @@ def _jacobian_unwrap(expr, route=None):
         return f(expr)  # scalar expression
 
     # the expanded route: the JIT before #823 tier 2, with the guard of #841
-    from underworld3.utilities._jit_graph import is_fractional_power
-
-    eps2 = sympy.Float(1.0e-36)
-
-    def _guard_sqrts(e):
-        # every FRACTIONAL power (is_fractional_power): +1/2 (the invariant
-        # itself), -1/2 (its reciprocal in eta_pl = tau_y/(2 edot_II)), -3/2
-        # (their derivatives), and the powers SymPy merges them into — all
-        # singular in value or derivative at a zero-argument state.
-        # The same bottom-up rebuild as `e.replace(query, value)`, memoised on node
-        # identity: the unwrapped flux repeats its shared sub-expressions as the same
-        # object, and `replace` walked every occurrence (measured 16 s of a 108 s
-        # notch compile, #823).
-        memo = {}
-
-        def guard(n):
-            hit = memo.get(id(n))
-            if hit is not None:
-                return hit[1]
-            out = n
-            args = getattr(n, "args", None)
-            if args:
-                new_args = tuple(guard(a) for a in args)
-                if any(a is not b for a, b in zip(args, new_args)) and args != new_args:
-                    out = n.func(*new_args)
-                    # replace(simultaneous=True): a rebuild that collapses to one of
-                    # the changed arguments is not matched again
-                    if any(out == a and a != b for a, b in zip(args, new_args)):
-                        memo[id(n)] = (n, out)
-                        return out
-                if is_fractional_power(out):
-                    out = sympy.Pow(out.args[0] + eps2, out.exp)
-            memo[id(n)] = (n, out)
-            return out
-
-        return guard(e)
-
     f = lambda e: _guard_sqrts(
         _unwrap_expression(e, mode="symbolic_keep_constants"))
     if isinstance(expr, sympy.MatrixBase):
@@ -366,6 +385,94 @@ def _jacobian_unwrap(expr, route=None):
 
 
 include "petsc_extras.pxi"
+
+
+cdef PetscInt _add_boundary(DM cdm, DMBoundaryConditionType bc_type, bytes name, bytes label_name,
+                            PetscInt field, PetscInt n_components, const PetscInt *components,
+                            void (*bc_fn)() noexcept, void (*bc_fn_t)() noexcept,
+                            PetscInt n_ids, const PetscInt *ids) except? -1:
+    """Add one boundary condition to ``cdm`` and return its PETSc index.
+
+    One rule for every condition, essential or natural, whatever label it is
+    keyed on: it is refused here, naming what is wrong, when
+
+    - no rank holds its label (#1138: it would go in on a null label, which
+      ends the process at the solve);
+    - its label values mark no point on any rank (a boundary the mesh lists
+      but has no faces for: the condition would go in on nothing and the solve
+      would run without it, silently);
+    - its field is not one of the solver's DM fields (found in the review of
+      PR #1170: DMAddBoundary refused it and the refusal was discarded).
+
+    Each test is decided over every rank before any rank refuses. A label made
+    after distribution exists only on the ranks that hold its points; the C
+    wrapper gives the other ranks an empty one, so every rank adds the
+    condition.
+    """
+    cdef PetscInt bd = -1
+    cdef PetscInt i
+    comm = cdm.getComm().tompi4py()
+    label = label_name.decode()
+    condition = name.decode()
+    here = cdm.getLabel(label) if cdm.hasLabel(label) else None
+    if not comm.allreduce(here is not None, op=uw.MPI.LOR):
+        # Each rank holds its own labels; the message names all of them, so it
+        # is the same text on every rank.
+        held = {cdm.getLabelName(k) for k in range(cdm.getNumLabels())}
+        labels = sorted(set().union(*comm.allgather(held)))
+        raise ValueError(
+            f"The boundary condition '{condition}' names the label '{label}', which "
+            f"this mesh's DM does not hold. Its labels are: {', '.join(labels)}.")
+    values = [ids[i] for i in range(n_ids)]
+    marked = sum(here.getStratumSize(v) for v in values) if here is not None else 0
+    if comm.allreduce(int(marked), op=uw.MPI.SUM) == 0:
+        raise ValueError(
+            f"The boundary condition '{condition}' is on label '{label}' with value(s) "
+            f"{values}, which mark no point of this mesh: the mesh lists the boundary "
+            f"but has no faces for it, and the condition would act on nothing.")
+    n_fields = cdm.getNumFields()
+    if not 0 <= field < n_fields:
+        raise ValueError(
+            f"The boundary condition '{condition}' is on field {field}, and the solver's "
+            f"DM has fields 0 to {n_fields - 1}. A solver's field numbers are its own "
+            f"(velocity 0, pressure 1, multipliers from 2), not a variable's field_id.")
+    CHKERRQ(PetscDSAddBoundary_UW(cdm.dm, bc_type, name, label_name, field, n_components,
+                                  <PetscInt *> components, bc_fn, bc_fn_t, n_ids, ids, NULL, &bd))
+    return bd
+
+
+cdef PetscDSResidualFn _residual_fn(PtrContainer ext, index, fn):
+    """The compiled residual for ``fn``, or NULL for a term that is absent."""
+    if fn is None:
+        return NULL
+    return ext.fns_residual[index[fn]]
+
+
+cdef PetscDSJacobianFn _jacobian_fn(PtrContainer ext, index, fn):
+    """The compiled Jacobian for ``fn``, or NULL for a block that is zero."""
+    if fn is None:
+        return NULL
+    return ext.fns_jacobian[index[fn]]
+
+cdef _add_essential_boundary(DM cdm, PtrContainer ext, ext_dict, bc, PetscInt field_id,
+                             PetscInt label_value):
+    """Register one essential (Dirichlet) condition on DM field ``field_id``
+    through :func:`_add_boundary` (so it is refused, naming why, where the
+    Stokes velocity conditions are); returns PETSc's id for it."""
+    cdef PetscInt [::1] comps_view = bc.components
+    cdef PetscInt ind = label_value
+    fn_index = ext_dict.ebc[sympy.Matrix([[bc.fn]]).as_immutable()]
+    return _add_boundary(cdm,
+                        5,   # DM_BC_ESSENTIAL_FIELD
+                        str(bc.boundary+f"{bc.components}").encode('utf8'),
+                        str(bc.boundary).encode('utf8'),
+                        field_id,
+                        bc.components.shape[0],
+                        <const PetscInt *> &comps_view[0],
+                        <void (*)() noexcept>ext.fns_bcs[fn_index],
+                        NULL,
+                        1,
+                        <const PetscInt *> &ind)
 
 
 def _discard_preconditioner_setup(pc):
@@ -430,6 +537,204 @@ def _drop_solver_options(prefix, token):
                 opts.delValue(name)
     except Exception:
         pass
+
+
+class SolverReset:
+    """Scoped resets of a solver (``solver.reset``).
+
+    Each scope clears exactly what it names, is idempotent, and changes only
+    Python state that is the same on every rank, so it is safe to call on every
+    rank (a rank without cells included) and takes no collective. The solver's
+    CONFIGURATION is never reset by any scope: its constitutive model and
+    parameters, tolerances, PETSc options, preconditioner choice and nullspace
+    settings stay. Fields keep their values.
+
+    Scopes (``scopes`` lists the ones this solver has):
+
+    ``conditions``
+        Every registered boundary condition: essential, natural (Nitsche
+        included), rotated free slip and, on the Stokes family, the constraint
+        conditions with their multipliers. The discretisation is rebuilt on the
+        next solve, since the conditions are compiled into it.
+    ``nullspace`` (Stokes family)
+        The nullspace objects built on the current discretisation's numbering;
+        they are rebuilt from the nullspace settings on the next solve.
+    ``discretisation``
+        The DM, its hierarchy and the SNES; rebuilt on the next solve. The
+        nullspace objects are numbered on the DM, so they go with it (and
+        with ``conditions``, which drops the DM too). The registered
+        conditions are kept.
+    ``all``
+        All of the above: a new boundary-value problem on the same solver and
+        fields.
+    """
+
+    def __init__(self, solver):
+        self._solver = solver
+
+    @property
+    def scopes(self):
+        """The names of the scopes this solver has, ``all`` last."""
+        names = ["conditions", "discretisation"]
+        if hasattr(self._solver, "_reset_stokes_nullspace"):
+            names.insert(1, "nullspace")
+        return tuple(names + ["all"])
+
+    def conditions(self):
+        """Forget every registered boundary condition (see the class docstring)."""
+        s = self._solver
+        s.essential_bcs = []
+        s.natural_bcs = []
+        if getattr(s, "_rotated_freeslip_bcs", None):
+            s._rotated_freeslip_bcs = []
+        if getattr(s, "_block_constraint_bcs", None):
+            for h in s._multipliers:
+                s.fields.pop(getattr(h, "_solver_field_name", None), None)
+            s._multipliers = []
+            s._multiplier_screening = []
+            s._block_constraint_bcs = []
+            s._needs_function_rewire = True
+        # the conditions are compiled into the discretisation
+        s._reset_discretisation()
+
+    def nullspace(self):
+        """Forget the built nullspace objects (Stokes family; no-op elsewhere)."""
+        s = self._solver
+        if hasattr(s, "_reset_stokes_nullspace"):
+            s._reset_stokes_nullspace()
+            s.is_setup = False
+
+    def discretisation(self):
+        """Drop the DM, its hierarchy and the SNES; keep the conditions."""
+        self._solver._reset_discretisation()
+
+    def all(self):
+        """A new boundary-value problem: conditions, nullspace and discretisation."""
+        self.conditions()
+        self.nullspace()
+        self.discretisation()
+
+
+#: PETSc's default zero-pivot tolerance for LU and ILU in double precision: a
+#: pivot below it is treated as zero (#1059).
+_PETSC_ZERO_PIVOT = 2.22045e-14
+
+#: How far above that tolerance a pressure block's smallest diagonal entry may
+#: lie and still be blamed for a failed factorisation (#1059). ILU pivots can fall
+#: a little below the diagonal they start from; a hundredfold is a wide margin.
+_PIVOT_SUSPECT = 100.0
+
+#: The widest span of a pressure block's diagonal that one rescaling of the
+#: viscosity brings into range (#1059). Measured on a unit box (cell size 0.1, P2/P1)
+#: with the viscosity centred on one: a viscosity contrast of 1e8 (diagonal span
+#: 4.4e8) solves by default, 1e9 does not. Within it a model whose pivots fail is too
+#: viscous as a whole (reference quantities fix it); beyond it, the contrast is the
+#: problem.
+_RESCALABLE_SPAN = 1.0e8
+
+
+def _not_real(val):
+    """Why a boundary value is not a usable real number, or None (#1350).
+
+    nan (a float's, numpy's or sympy's), zoo, and a complex constant (sympy's,
+    Python's or numpy's, with a nonzero imaginary part) are not real. A sympy
+    constant whose realness sympy cannot decide (exp(I/7) + exp(-I/7), an
+    unevaluated Integral) is not known to be real. A symbolic value (a field, a
+    coordinate) is not judged here."""
+    if isinstance(val, np.ndarray) and val.ndim == 0:
+        val = val.item()
+    if isinstance(val, sympy.Basic) and not val.is_number:
+        # a named expression is judged by what it holds; a value with fields or
+        # coordinates in it, by its form with them as nonzero real symbols
+        # (I*x is not real wherever x is not 0)
+        from underworld3.function.expressions import unwrap
+        try:
+            val = sympy.sympify(unwrap(val, keep_constants=False))
+        except (TypeError, ValueError, AttributeError, sympy.SympifyError):
+            return None                      # not reduced here: not judged
+        if val in (sympy.oo, -sympy.oo):         # zoo is refused below, as not real
+            return ("holds an infinity, which is not a value; use sympy.oo or None "
+                    "directly as the free marker")
+        if not val.is_number:
+            leaves = {a: sympy.Dummy(real=True, nonzero=True)
+                      for a in val.atoms(sympy.core.function.AppliedUndef)}
+            leaves.update({x: sympy.Dummy(real=True, nonzero=True) for x in val.free_symbols})
+            return ("is not a real number"
+                    if val.xreplace(leaves).is_extended_real is False else None)
+    if isinstance(val, (complex, np.complexfloating)):
+        if val.imag != 0:
+            return "is not a real number"
+        val = val.real
+    if isinstance(val, (float, np.floating)):
+        return "is not a real number" if val != val else None
+    if isinstance(val, sympy.Basic) and val.is_number:
+        real = val.is_extended_real
+        if real is False or val is sympy.nan:
+            return "is not a real number"
+        if real is None:
+            return ("is not known to be real. If it is, give its value: "
+                    "value.evalf(chop=True)")
+    return None
+
+
+def _refuse_on_every_rank(error):
+    """Raise on every rank if any rank has a refusal (#1350).
+
+    ``error`` is this rank's refusal: an exception, a message (a ValueError), or
+    None. A boundary value can differ by rank (computed from rank-local data); a
+    refusal on one rank alone left the others in the solve's collectives, and
+    the run hung. Every rank raises the first refusing rank's error, with the
+    refusing ranks named on its first line. It keeps its type if that is a
+    ValueError or TypeError (or a subclass), or one of underworld3's own;
+    anything else (an OverflowError from float()) is a ValueError that names
+    the original type. Collective: every rank calls it, refused or not."""
+    if isinstance(error, str):
+        error = ValueError(error)
+    mine = None
+    if error is not None:
+        cls = type(error)
+        mine = (cls.__module__, cls.__qualname__, str(error))
+    comm = uw.mpi.comm
+    refusals = comm.allgather(mine) if comm.size > 1 else [mine]
+    ranks = [r for r, m in enumerate(refusals) if m is not None]
+    if not ranks:
+        return
+    module, qualname, text = refusals[ranks[0]]
+    if len(ranks) < len(refusals):
+        first, _, rest = text.partition("\n")
+        suffix = f" (on rank{'s' if len(ranks) > 1 else ''} {', '.join(map(str, ranks))})"
+        text = first + suffix + ("\n" + rest if rest else "")
+    raise _rebuilt_refusal(module, qualname, text) from error
+
+
+def _rebuilt_refusal(module, qualname, text):
+    """The exception to raise for a refusal of type ``module.qualname``.
+
+    The type is looked up, never imported (an import on another rank could fail
+    or have effects, and break the error path itself): a builtin exception, or
+    one of underworld3's own from a module already loaded. It is kept if it is a
+    ValueError or TypeError (or a subclass) or underworld3's own, and can be made
+    from the message alone. Anything else is a ValueError with the original
+    type's name as its prefix."""
+    import builtins
+    import sys
+    if module == "builtins":
+        owner = builtins
+    elif module.split(".")[0] == "underworld3":
+        owner = sys.modules.get(module)
+    else:
+        owner = None
+    cls = owner
+    for part in qualname.split(".") if owner is not None else ():
+        cls = getattr(cls, part, None)
+    if isinstance(cls, type) and issubclass(cls, Exception) and (
+            issubclass(cls, (ValueError, TypeError)) or module.split(".")[0] == "underworld3"):
+        try:
+            return cls(text)
+        except TypeError:                   # its constructor wants more than a message
+            pass
+    return ValueError(f"{qualname}: {text}")
+
 
 
 class SolverBaseClass(uw_object):
@@ -1321,6 +1626,11 @@ class SolverBaseClass(uw_object):
         # record. A user registration (set_custom_fmg) is a demand and is kept.
         if isinstance(self._custom_mg, dict) and self._custom_mg.get("auto_cached"):
             self._custom_mg = None
+        # FAC keys an install left for a solve that never set them up would be read
+        # by the route that replaces it: a GAMG level built a composite with no
+        # members (PETSc error 73, #1019).
+        from underworld3.utilities.custom_mg import _release_fac_keys
+        _release_fac_keys(self, force=True)
         # Force a full rebuild so the new option bundle is pushed to PETSc.
         self.is_setup = False
 
@@ -1450,9 +1760,10 @@ class SolverBaseClass(uw_object):
         # time with err62 "Could not locate matching functional for injection"
         # on the common curved-shell cases (issue #276) as well as some flat
         # high-degree ones. The Stokes velocity sub-block (prefix
-        # "fieldsplit_velocity_") is the validated, robust native-FMG path and is
-        # unaffected. So a single-field solver never routes to NATIVE FMG. Two
-        # routes instead (#478):
+        # "fieldsplit_velocity_") is the validated, robust native-FMG path for a
+        # P2 velocity; a velocity of degree 3 or more cannot take it either, and
+        # is gated below (#821). So a single-field solver never routes to NATIVE
+        # FMG. Two routes instead (#478):
         #  * explicit `preconditioner="fmg"` is honoured via custom-P transfers
         #    over the mesh's own dm_hierarchy (no DMCreateInjection anywhere, so
         #    the err62 failure mode cannot arise). The options DB deliberately
@@ -1489,6 +1800,33 @@ class SolverBaseClass(uw_object):
                     reason="declined",
                     detail="single-field native FMG is fragile (#276); "
                            "auto never routes there")
+            want_fmg = False
+
+        # PETSc cannot inject a Lagrange space of degree 3 or more between the
+        # levels of a refined DMPlex: DMCreateInjection fails with error 62 ("Could
+        # not locate matching functional for injection") on simplices and quads,
+        # whatever the node placement, so a P3 velocity on the native route failed
+        # at its first solve (#821). The custom-P transfers need no injection and
+        # converge on the same hierarchy, so a P3+ velocity takes them, as an
+        # explicit single-field "fmg" does: GAMG stays the base configuration, the
+        # custom-P PCMG is installed at the first solve, and a failed transfer
+        # build degrades to GAMG, recorded. This is not a new default for any
+        # discretisation that worked: the native route raised for these.
+        velocity_degree = getattr(getattr(self, "u", None), "degree", 0) or 0
+        if want_fmg and prefix == "fieldsplit_velocity_" and velocity_degree >= 3:
+            self._pc_single_field_geo_requested = True
+            # an explicit set_custom_fmg already owns the block: nothing was declined
+            if getattr(self, "_custom_mg", None) is None:
+                self._record_pc_fallback(
+                  "high_degree_velocity_gate",
+                  requested=f"native geometric FMG (preconditioner={self._preconditioner!r})",
+                  installed="custom-P geometric MG (resolved at first solve)",
+                  reason="declined",
+                  detail=f"native FMG needs DMCreateInjection, which PETSc cannot build "
+                         f"for a degree-{velocity_degree} velocity on a refined DMPlex "
+                         f"(#821); the velocity block takes custom-P transfers over the "
+                         f"mesh hierarchy instead, degrading to GAMG (recorded) if the "
+                         f"transfer build fails")
             want_fmg = False
 
         # The option VALUES live in utilities.multigrid_options, which is the
@@ -1580,18 +1918,27 @@ class SolverBaseClass(uw_object):
                 )
             opts[gkey] = "both"
 
-    def _check_expression_meshes(self):
-        """Check that all MeshVariable symbols in solver expressions
-        belong to this solver's mesh.
+    def _refresh_nitsche_terms(self):
+        """Rebuild each Nitsche condition's boundary terms from the model as it is now.
 
-        Raises a clear error if variables from a different mesh are
-        found, rather than letting the JIT fail with a cryptic message.
+        ``add_nitsche_bc`` builds the terms when it is called and keeps the
+        builder; the solver calls this when it builds its pointwise functions,
+        so the boundary traction and penalty read the flux and ``K`` the volume
+        reads. A viscoelastic model is elastic only once its step is set, which
+        a solve does after the condition was added (#1391). A model whose flux
+        has not changed gives the same expressions, so the same kernels. The
+        traction is the model's flux only: a grad-div penalty or a DEVSS term
+        in the volume flux is not in it.
         """
-        from underworld3.function.expressions import extract_meshes
+        for index, bc in enumerate(self.natural_bcs):
+            if bc.type != "nitsche":
+                continue
+            fn_f, fn_F, fn_p = bc.fns["nitsche_terms"]()
+            self.natural_bcs[index] = bc._replace(fn_f=fn_f, fn_F=fn_F, fn_p=fn_p)
 
-        solver_mesh = self.mesh
-
-        # Collect all sympy expressions from the solver
+    def _input_expressions(self):
+        """The solver's own inputs as sympy expressions: the body force, the
+        natural boundary values and the constitutive parameters."""
         exprs = []
 
         if hasattr(self, 'bodyforce') and self.bodyforce is not None:
@@ -1619,6 +1966,43 @@ class SolverBaseClass(uw_object):
                             exprs.append(val)
                     except (AttributeError, TypeError):
                         pass
+        return exprs
+
+    def _refuse_dimensional_function_arguments(self):
+        """In a model with reference quantities, refuse a function of a
+        dimensional argument (``sin(pi*x)``, ``exp(eta1)``) anywhere in the
+        solver's inputs: the body force, the source term, the boundary values
+        and the constitutive parameters. Run at every solve, so a named
+        expression reassigned after it was set is checked too. The same on
+        every rank: the inputs are."""
+        from underworld3.function import functions_unit_system as _fus
+
+        if _fus._internal_resampling_depth or not uw.get_default_model().has_units():
+            return
+        exprs = self._input_expressions()
+        f = getattr(self, "f", None) if hasattr(type(self), "f") else None
+        if hasattr(f, "atoms"):
+            exprs.append(f)
+        for bc in getattr(self, "essential_bcs", []):
+            fn = getattr(bc, "fn", None)
+            if hasattr(fn, "atoms"):
+                exprs.append(fn)
+        for expr in exprs:
+            _fus._refuse_dimensional_function_argument(expr, where=f"{type(self).__name__}.solve")
+
+    def _check_expression_meshes(self):
+        """Check that all MeshVariable symbols in solver expressions
+        belong to this solver's mesh.
+
+        Raises a clear error if variables from a different mesh are
+        found, rather than letting the JIT fail with a cryptic message.
+        Runs on every solve, collectively; it also refuses a swarm proxy that
+        can never be refreshed and is behind its particles (#1398).
+        """
+        from underworld3.function.expressions import extract_meshes
+
+        solver_mesh = self.mesh
+        exprs = self._input_expressions()
 
         # Extract all meshes from all expressions
         foreign_meshes = set()
@@ -1635,6 +2019,12 @@ class SolverBaseClass(uw_object):
                 f"a solver expression must belong to the solver's mesh. "
                 f"Use var.copy_into() to transfer data before building expressions."
             )
+
+        # A swarm proxy these expressions read that can never be refreshed
+        # and is behind its particles (its swarm or variable gone) would be
+        # solved with silently; refused on every rank together (#1398).
+        from underworld3.swarm import _meshvars_read_by, _refuse_proxies_never_refreshed
+        _refuse_proxies_never_refreshed(_meshvars_read_by(exprs))
 
 
         return
@@ -1701,6 +2091,10 @@ class SolverBaseClass(uw_object):
         next solve runs as it would in a run started cold from the restored
         fields."""
         self._has_solution = bool(s.has_solution)
+        # The adjoint's verdict follows the restored state, not whatever ran
+        # before the restore: a snapshot without a solution admits no adjoint
+        # until a solve converges (TranscriptAdjoint replays, so it re-records).
+        self._last_solve_converged = bool(s.has_solution)
         self._reset_preconditioner()
         # the rotated free-slip path solves with its own cached operator and
         # preconditioner, and a hint that licenses a shortcut on the next solve
@@ -1740,7 +2134,8 @@ class SolverBaseClass(uw_object):
         """
         return self._has_solution
 
-    def _plan_picard_warmup(self, picard, zero_init_guess, own_loop=False, staged_loop=False):
+    def _plan_picard_warmup(self, picard, zero_init_guess, own_loop=False, staged_loop=False,
+                            own_loop_cold_step=False):
         """Decide this solve's Picard warm-up (Layer 1). Every solver class calls this
         from ``solve()`` before ``_build``.
 
@@ -1750,33 +2145,47 @@ class SolverBaseClass(uw_object):
         per-solve records. By :attr:`consistent_jacobian`:
 
         * ``True``: ``picard`` Picard steps, then Newton. A cold start takes ONE
-          automatically, except for a ``ksponly`` solve, a flux whose coefficient does
-          not depend on the unknowns, and a solver that runs its own loop
-          (``own_loop``: rotated free-slip, fault contact). ``picard < 0`` forbids it.
-          The first warm-up compiles the Jacobian in the blended form
-          ``J_p + alpha (J_n - J_p)`` (one rewire; sticky).
+          automatically, except for a ``ksponly`` solve and a flux whose coefficient
+          does not depend on the unknowns. ``picard < 0`` forbids it. The first
+          warm-up compiles the Jacobian in the blended form
+          ``J_p + alpha (J_n - J_p)`` (one rewire; sticky). A solver that runs its
+          own loop (``own_loop``: rotated free-slip, fault contact) gets the count
+          in ``self._own_loop_picard`` and stages it itself; the cold start's
+          automatic step is in that count only with ``own_loop_cold_step`` (the
+          Stokes saddle point), otherwise only an explicit ``picard`` is.
         * ``"continuation"``: ``picard`` holds alpha = 0 for the first ``picard``
           iterations of the ramp.
         * ``False``: every iteration already is a Picard step.
 
         ``staged_loop``: the solver's own loop stages Picard then Newton itself
-        (rotated free-slip); an explicit ``picard > 0`` under ``True`` then only
-        compiles the blended Jacobian for it to stage with.
+        (rotated free-slip, fault contact: ``rotated_bc.solve_rotated_freeslip``); a
+        warm-up under ``True`` then only compiles the blended Jacobian for it to
+        stage with.
         """
         picard = int(picard or 0)
+        # A solve is starting: until it records its own verdict, there is no
+        # converged state to take an adjoint about. Without this a solve that
+        # raises left the previous solve's True standing (measured: a gradient
+        # 15.5x off FD accepted). Every solver family calls this before _build.
+        self._last_solve_converged = False
         self._picard_stages = None
         self._picard_warmup_record = None
         self._pending_picard = 0
         self._warned_this_solve = set()
         self._continuation_min_picard = 0
         self._continuation_stages = None      # never report a previous solve's stages
+        self._own_loop_picard = max(picard, 0)
         mode = self.consistent_jacobian
         if mode == "continuation":
             self._continuation_min_picard = max(picard, 0)
             return
         if mode is not True:
             return
-        if own_loop:
+        if own_loop and not own_loop_cold_step:
+            # A loop that takes only an explicit count (the vector solvers' rotated
+            # path): no cold-start rule, and so no linearity test, whose probe reads
+            # attributes such as a sheet's lazily built diagnostic pressure
+            self._own_loop_picard = max(picard, 0)
             if staged_loop and picard > 0 and not self._picard_blend:
                 self._picard_blend = True
                 self._needs_function_rewire = True
@@ -1786,6 +2195,13 @@ class SolverBaseClass(uw_object):
         if (picard == 0 and (zero_init_guess or self._solution_is_trivially_zero())
                 and not self._snes_is_linear() and not self._flux_is_linear_in_unknowns()):
             picard = 1
+        if own_loop:
+            # The Stokes loop takes the cold-start rule's count and stages it itself
+            self._own_loop_picard = max(picard, 0)
+            if staged_loop and picard > 0 and not self._picard_blend:
+                self._picard_blend = True
+                self._needs_function_rewire = True
+            return
         if picard <= 0:
             return
         self._pending_picard = picard
@@ -1967,6 +2383,10 @@ class SolverBaseClass(uw_object):
         if converged is None:
             converged = self.snes is not None and self.snes.getConvergedReason() > 0
         self._has_solution = bool(converged)
+        # The verdict of the last solve itself, kept apart from has_solution: a
+        # rebuild clears has_solution (the warm-start claim) but does not make
+        # the solve that ran converge or not. adjoint_solve reads this (#804).
+        self._last_solve_converged = bool(converged)
 
     class _Unknowns:
         """
@@ -2172,6 +2592,15 @@ class SolverBaseClass(uw_object):
                     f"{len(rotated)} rotated constraint(s): this solver's "
                     f"adjoint_solve transposes the unrotated operator, and the "
                     f"rotated transpose is routed only for the Stokes saddle point")
+        # TODO(BUG): unfinished work. The rotated adjoint solves through the same
+        # split as the forward (rotated_bc._velocity_split_is takes the coupled fields
+        # into split 0), but no adjoint-against-finite-difference test covers it yet.
+        coupled = getattr(self, "_coupled_fields", None) or []
+        if rotated and coupled:
+            return (False,
+                    f"{len(rotated)} rotated constraint(s) with {len(coupled)} coupled "
+                    f"field(s): the rotated adjoint is not yet verified with coupled "
+                    f"fields in its split")
         if not self.consistent_jacobian and not self._residual_is_linear_in_unknown():
             return (True,
                     "implicit residual: Jacobian transpose for the state, symbolic "
@@ -2193,6 +2622,90 @@ class SolverBaseClass(uw_object):
         :meth:`_adjoint_support` for what refuses and why.
         """
         return self._adjoint_support()
+
+    #: Relative tolerance of the adjoint's linear solve. ``None`` derives it from
+    #: the solver: ``0.1 * tolerance``, the margin the solvers' own ``tolerance``
+    #: setters give a linear solve (#769). It only ever TIGHTENS: the KSP runs at
+    #: ``min(its own rtol, this)``. The rotated route solves its own (direct)
+    #: adjoint and does not read it.
+    adjoint_ksp_rtol = None
+
+    def _refuse_adjoint_of_unconverged_solve(self):
+        """An adjoint about a state the forward solve never reached is not the
+        adjoint of anything: its multiplier is undefined off the constraint
+        manifold, and the number it gives is simply wrong (#804: 35% off, no
+        warning). Refused here, on the solver that did the solving, so every
+        route (``gradient``, a transcript walk, a direct call) is covered."""
+        if getattr(self, "_last_solve_converged", None) is False:
+            report = getattr(self, "_solve_report", None)
+            if report is not None and not getattr(report, "converged", True):
+                why = getattr(report, "reason_str", None) or "it did not converge"
+            else:
+                # the report is from an earlier solve: this one raised, or the
+                # solver was restored to a state without a solution
+                why = "no converged solve since it raised or the solver was restored"
+            raise RuntimeError(
+                f"adjoint_solve: the last solve of {type(self).__name__}({self.u.name}) "
+                f"did not converge ({why}). The adjoint is taken about the state "
+                f"the solve ended in, and that state is not a solution, so its "
+                f"adjoint is not the adjoint of the problem. Converge the forward "
+                f"solve first.")
+
+    @staticmethod
+    def _check_adjoint_target(target, forward, what):
+        """``target`` must be on the forward field's space: it receives that
+        space's coefficients. Checked before the transposed solve, so a wrong
+        space fails at once rather than as a bare broadcast error after the
+        solve has run (#781)."""
+        if target is None:
+            return
+
+        def space(v):
+            return (int(getattr(v, "degree", -1)), bool(getattr(v, "continuous", True)),
+                    int(getattr(v, "num_components", 1)))
+
+        if target.mesh is not forward.mesh or space(target) != space(forward):
+            raise ValueError(
+                f"adjoint_solve: target {what} variable '{target.name}' is on "
+                f"(degree, continuous, components) = {space(target)}, but the forward "
+                f"{what} field '{forward.name}' is on {space(forward)}"
+                + ("" if target.mesh is forward.mesh else ", and on another mesh")
+                + ". The adjoint target must mirror the forward space: build it from "
+                f"the forward variable's own degree and continuity, not the defaults.")
+
+    def _adjoint_linear_tolerance(self, ksp):
+        """Context for the adjoint's linear solve on the solver's own KSP.
+
+        A Newton solve's linear solves are deliberately inexact: with
+        Eisenstat-Walker on, the SNES re-picks the KSP's ``rtol`` before each
+        linear solve, from 0.3 on the first. That is right for a forward step,
+        whose Newton iteration corrects the error. The adjoint has no outer
+        iteration: its error goes straight into every sensitivity (measured,
+        #769: 10% short at rtol 0.3, and the KSP reports converged). So for the
+        transposed solve EW is switched off and the KSP is held to
+        :attr:`adjoint_ksp_rtol` (never looser than it already was); both are
+        put back after it."""
+        import contextlib
+
+        @contextlib.contextmanager
+        def held():
+            snes = self.snes
+            use_ew = bool(snes.getUseEW())
+            rtol, atol, dtol, max_it = ksp.getTolerances()
+            want = self.adjoint_ksp_rtol
+            if want is None:
+                tol = getattr(self, "_tolerance", None)
+                want = 0.1 * float(tol) if tol else rtol
+            snes.setUseEW(False)
+            ksp.setTolerances(rtol=min(float(rtol), float(want)), atol=atol,
+                              divtol=dtol, max_it=max_it)
+            try:
+                yield
+            finally:
+                ksp.setTolerances(rtol=rtol, atol=atol, divtol=dtol, max_it=max_it)
+                snes.setUseEW(use_ew)
+
+        return held()
 
     def adjoint_solve(self, rhs, target=None):
         r"""Solve the adjoint of the LAST solve: :math:`K^T \mu = b`.
@@ -2240,7 +2753,13 @@ class SolverBaseClass(uw_object):
         ------
         RuntimeError
             If this solve refuses an adjoint (:meth:`adjoint_support` says
-            why), or no solve has run.
+            why), no solve has run, or the last solve did not converge.
+        ValueError
+            If ``target`` is not on the unknown's space.
+
+        The linear solve is held to :attr:`adjoint_ksp_rtol` with
+        Eisenstat-Walker off: the forward Newton's inexact linear tolerance
+        would go straight into the sensitivities (#769).
         """
         supported, why = self._adjoint_support()
         if not supported:
@@ -2250,6 +2769,8 @@ class SolverBaseClass(uw_object):
             raise RuntimeError(
                 "adjoint_solve: no forward solve to take the adjoint of. Call "
                 "solve() first; the adjoint is taken about the state it ended in.")
+        self._refuse_adjoint_of_unconverged_solve()
+        self._check_adjoint_target(target, self.u, "unknown")
         import numpy as np
 
         cdef DM dm
@@ -2294,16 +2815,25 @@ class SolverBaseClass(uw_object):
         x = gvec.duplicate()
         x.set(0.0)
 
-        if by_kernels:
-            # J IS K^T: assembled from the transposed kernels. Solve forwards.
-            ksp = self.snes.getKSP()
-            ksp.setOperators(J, P)
-            ksp.solve(b, x)
-            reason = int(ksp.getConvergedReason())
-            self._uninstall_adjoint_kernels(tangent)
-        else:
-            reason = _solve_transposed(self.snes.getKSP(), J, P, b, x)
-            self._restore_tangent(tangent)
+        ksp = self.snes.getKSP()
+        try:
+            if by_kernels:
+                # J IS K^T: assembled from the transposed kernels. Solve forwards.
+                ksp.setOperators(J, P)
+                with self._adjoint_linear_tolerance(ksp):
+                    ksp.solve(b, x)
+                reason = int(ksp.getConvergedReason())
+            else:
+                with self._adjoint_linear_tolerance(ksp):
+                    reason = _solve_transposed(ksp, J, P, b, x)
+        finally:
+            # In a finally, as on the Stokes route: a raise inside the adjoint
+            # KSP left the transposed kernels installed, and the next forward
+            # solve ran Newton on K^T (measured: 12 Newton its against 3).
+            if by_kernels:
+                self._uninstall_adjoint_kernels(tangent)
+            else:
+                self._restore_tangent(tangent)
 
         if target is not None:
             # Homogeneous constraints: the local vector is zeroed before the
@@ -2626,12 +3156,21 @@ class SolverBaseClass(uw_object):
                 ghost = set(int(q) for q in graph[1])
         except Exception:
             ghost = set()
+        # A boundary can have no point on this rank. getStratumIS then hard-aborts
+        # for a value missing from the rank's own value set, and otherwise returns
+        # an IS wrapping a NULL handle (not None) whose first use segfaults; that
+        # took every datum sensitivity down at np >= 2. Ask the rank's values
+        # first, and test the IS itself.
+        values_is = label.getValueIS()
+        local_values = set(int(v) for v in values_is.getIndices()) if values_is else set()
         owner = {}
         for index, bc in enumerate(self.essential_bcs):
             if int(bc.f_id) != 0:
                 continue
+            if int(bc.boundary_label_val) not in local_values:
+                continue
             stratum = label.getStratumIS(int(bc.boundary_label_val))
-            if stratum is None:
+            if not stratum:
                 continue
             points = set()
             for q in stratum.getIndices():
@@ -2656,7 +3195,7 @@ class SolverBaseClass(uw_object):
         Zero, at no cost, when no datum reads ``wrt``."""
         import numpy as np
         import sympy
-        from underworld3.adjoint import _shared_scratch
+        from underworld3.adjoint import _shared_scratch, _value_at
         derivatives = {}
         for index, bc in enumerate(self.essential_bcs):
             d = diff_wrt_field(self._peel_except(sympy.Matrix(bc.fn), wrt), wrt)
@@ -2677,20 +3216,101 @@ class SolverBaseClass(uw_object):
             if misfit_dual is not None:
                 rows = rows + np.asarray(misfit_dual, dtype=float).reshape(-1, n)
             X = np.asarray(self.u.coords_nd)
-            total = 0.0
+            nodes = {}
             for (node, comp), index in self._essential_datum_owner().items():
-                d = derivatives.get(index)
-                if d is None or d[comp] == 0:
-                    continue
-                expr = sympy.sympify(d[comp])
-                if expr.is_Number:
-                    value = float(expr)
-                else:
-                    value = float(np.asarray(uw.function.evaluate(expr, X[node:node + 1])).ravel()[0])
-                total += float(rows[node, comp]) * value
+                nodes.setdefault((index, comp), []).append(node)
+            total = 0.0
+            # One evaluation per condition and component, on every rank and in the
+            # same order, whether or not this rank owns any of its nodes: a datum
+            # that reads a mesh variable is evaluated collectively, and one call
+            # per owned node hung once ranks owned different numbers of them.
+            for index in sorted(derivatives):
+                d = derivatives[index]
+                for comp in range(len(d)):
+                    if d[comp] == 0:
+                        continue
+                    here = np.array(nodes.get((index, comp), []), dtype=int)
+                    expr = sympy.sympify(d[comp])
+                    if expr.is_Number:
+                        values = np.full(len(here), float(expr))
+                    else:
+                        values = _value_at(expr, X[here].reshape(-1, X.shape[1])).ravel()
+                    total += float(np.dot(rows[here, comp], values)) if len(here) else 0.0
         finally:
             _shared_scratch.give(reaction)
         return float(uw.mpi.comm.allreduce(total, op=uw.MPI.SUM))
+
+    def _essential_datum_field_dual(self, mu, field, lam=None, misfit_dual=None):
+        r"""The dual on ``field`` through the essential data, on its own nodes:
+        :math:`\big[(K^T\mu)_\Gamma + (\partial J/\partial u)_\Gamma\big]
+        \cdot \partial g/\partial f` at each constrained degree of freedom
+        (#787). The same reaction a parameter in a datum carries
+        (:meth:`_essential_datum_sensitivity`), with the derivative taken with
+        respect to the field's value at the node. Where ``field`` lives on the
+        unknown's own space its nodes are the constrained nodes, so the datum
+        at a node reads the field's value there and the map is exact; another
+        space needs a projection, and is refused.
+
+        Returns an array shaped ``(nodes, components)`` of ``field``'s local
+        array, nonzero on this rank's owned constrained nodes, or ``None`` when
+        no datum reads ``field``."""
+        import numpy as np
+        import sympy
+        from underworld3.adjoint import _shared_scratch, _value_at
+        nf = getattr(field, "num_components", 1)
+        derivatives = {}
+        for index, bc in enumerate(self.essential_bcs):
+            g = self._peel_except(sympy.Matrix(bc.fn), None)
+            ds = [sympy.Matrix(diff_wrt_field(g, field.sym[k])) for k in range(nf)]
+            if all(d.is_zero_matrix for d in ds):
+                continue
+            if int(bc.f_id) != 0:
+                raise NotImplementedError(
+                    f"gradient: field '{field.name}' enters an essential datum on field "
+                    f"{bc.f_id} of this solver; only data on the unknown carry a reaction term yet")
+            derivatives[index] = ds
+        if not derivatives:
+            return None
+        self._refuse_essential_datum_parameter(f"field '{field.name}'")
+        def space(v):
+            return (int(getattr(v, "degree", -1)), bool(getattr(v, "continuous", True)))
+        if field.mesh is not self.mesh or space(field) != space(self.u):
+            raise NotImplementedError(
+                f"gradient: field '{field.name}' enters an essential datum of "
+                f"{type(self).__name__}({self.u.name}) but lives on another space "
+                f"({space(field)} against {space(self.u)}): its dual through the datum "
+                f"needs a projection onto its nodes, which is not built yet (#787)")
+        reaction = self._essential_reaction(mu, lam)
+        try:
+            n = getattr(self.u, "num_components", 1)
+            rows = np.array(np.asarray(reaction.array), dtype=float).reshape(-1, n)
+            if misfit_dual is not None:
+                rows = rows + np.asarray(misfit_dual, dtype=float).reshape(-1, n)
+            X = np.asarray(self.u.coords_nd)
+            nodes = {}
+            for (node, comp), index in self._essential_datum_owner().items():
+                nodes.setdefault((index, comp), []).append(node)
+            dual = np.zeros((X.shape[0], nf))
+            # One evaluation per condition, field component and unknown
+            # component, on every rank and in the same order: a derivative that
+            # reads a mesh variable is evaluated collectively.
+            for index in sorted(derivatives):
+                for k in range(nf):
+                    d = derivatives[index][k]
+                    for comp in range(len(d)):
+                        if d[comp] == 0:
+                            continue
+                        here = np.array(nodes.get((index, comp), []), dtype=int)
+                        expr = sympy.sympify(d[comp])
+                        if expr.is_Number:
+                            values = np.full(len(here), float(expr))
+                        else:
+                            values = _value_at(expr, X[here].reshape(-1, X.shape[1])).ravel()
+                        if len(here):
+                            dual[here, k] += rows[here, comp] * values
+        finally:
+            _shared_scratch.give(reaction)
+        return dual
 
     def _refuse_essential_datum_parameter(self, wrt):
         """A datum that reads a parameter is handled through the reaction of
@@ -2706,7 +3326,8 @@ class SolverBaseClass(uw_object):
                     f"also carries a {kind} constraint whose tangent the reaction "
                     f"term does not include yet")
         for bc in (getattr(self, "natural_bcs", None) or []):
-            for fn in (getattr(bc, "fn_f", None), getattr(bc, "fn_F", None)):
+            for fn in (getattr(bc, "fn_f", None), getattr(bc, "fn_F", None),
+                       getattr(bc, "fn_p", None)):
                 if fn is None:
                     continue
                 import sympy
@@ -2735,15 +3356,23 @@ class SolverBaseClass(uw_object):
     def _adjoint_by_kernels(self):
         """Whether the adjoint operator is ASSEMBLED from the transposed
         kernels rather than obtained by transposing the assembled matrix.
-        The kernel route covers the volume terms; a boundary Jacobian (a
-        natural or Nitsche condition with a tangent) is not swapped yet, so
-        such a solver takes the matrix route. So does a rotated constraint: its
-        adjoint is the transpose of the ROTATED operator Q K Qᵀ, which
-        rotated_bc builds from the assembled FORWARD Jacobian — handing it K^T
-        would rotate the wrong matrix."""
+        The kernel route transposes the solver's own volume kernels only. A
+        boundary Jacobian (a natural or Nitsche condition with a tangent, a
+        multiplier constraint's boundary pair) and the blocks of a coupled
+        volume field are not swapped by it, so such a solver takes the matrix
+        route, which transposes the whole assembled operator. So does a rotated
+        constraint: its adjoint is the transpose of the ROTATED operator Q K Qᵀ,
+        which rotated_bc builds from the assembled FORWARD Jacobian — handing it
+        K^T would rotate the wrong matrix."""
         if getattr(self, "_rotated_freeslip_bcs", None):
             return False
-        return not (getattr(self, "natural_bcs", None) or [])
+        if getattr(self, "natural_bcs", None):
+            return False
+        if getattr(self, "_coupled_fields", None):
+            return False
+        if getattr(self, "_block_constraint_bcs", None):
+            return False
+        return True
 
     def _install_adjoint_kernels(self):
         """Rewire the solver to the kernels of the transposed form.
@@ -2814,16 +3443,22 @@ class SolverBaseClass(uw_object):
         self._needs_function_rewire = True    # the next forward solve rewires
 
     def _newton_alpha_for_adjoint(self):
-        """Under ``"continuation"``, put the tangent at full Newton for the
-        adjoint's Jacobian assembly; return what alpha was so it can be put back.
+        """Wherever the Jacobian is compiled in the blended form, put the tangent at
+        full Newton for the adjoint's Jacobian assembly; return what alpha was so it
+        can be put back.
 
-        The forward solve ramps alpha from 0 towards 1 as the residual drops
-        and may converge before it arrives, leaving the SNES holding a blend.
-        The blend is a fine tangent to converge on and the wrong matrix to
-        transpose: the adjoint wants dR/du, which is alpha = 1. Returns None
-        when continuation is not in use, and nothing is touched.
+        Under ``"continuation"`` the forward solve ramps alpha from 0 towards 1 and
+        may converge before it arrives. Under ``True`` a Picard warm-up compiles the
+        blend, and the rotated loop resets alpha to 0 when it ends (ready for the
+        next solve's Picard phase). Either way the SNES can be left holding a
+        frozen or blended tangent: a fine one to converge on, and the wrong matrix
+        to transpose, since the adjoint wants dR/du, which is alpha = 1. Returns None
+        when no blend is compiled, and nothing is touched.
         """
-        if self.consistent_jacobian != "continuation":
+        blended = (self.consistent_jacobian == "continuation"
+                   or (self.consistent_jacobian is True
+                       and getattr(self, "_picard_blend", False)))
+        if not blended:
             return None
         import sympy
 
@@ -2880,31 +3515,11 @@ class SolverBaseClass(uw_object):
             return False
 
     @staticmethod
-    def _peel_except(expression, wrt, depth=8):
-        """Expand every named expression in ``expression`` except ``wrt``.
-
-        A parameter reaches the residual through the constitutive model's own
-        named symbol — ``Parameters.diffusivity = kappa`` puts ``\\upkappa`` in
-        ``F1`` with ``kappa`` as its value — so differentiating the residual
-        as written with respect to ``kappa`` gives zero. ``fn_unwrap`` will not
-        do either: it substitutes every constant's VALUE, and the derivative
-        of a number is zero too. This substitutes each named expression by its
-        definition, one level at a time, and stops at ``wrt`` so the chain
-        rule has something to hold on to.
-        """
-        # A named expression whose value is a bare number is left as it is:
-        # the JIT passes it as a run-time constant, so the kernel compiled
-        # for the integrand survives a change of its value. Substituting the
-        # number recompiled every sensitivity at every evaluation of an
-        # inversion (four compiles per evaluation on the fault example).
-        for _ in range(depth):
-            named = [e for e in uw.function.fn_extract_expressions(expression)
-                     if e is not wrt and e != wrt
-                     and not getattr(getattr(e, "sym", None), "is_Number", False)]
-            if not named:
-                break
-            expression = expression.subs({e: e.sym for e in named})
-        return expression
+    def _peel_except(expression, wrt, depth=64):
+        """Expand every named expression in ``expression`` except ``wrt``:
+        :func:`underworld3.adjoint._peel_except`."""
+        from underworld3.adjoint import _peel_except
+        return _peel_except(expression, wrt, depth)
 
     def sensitivity(self, mu, wrt, lam=None, misfit_dual=None):
         r"""``d J / d m`` for a scalar parameter ``wrt``, given the adjoint state.
@@ -2918,25 +3533,91 @@ class SolverBaseClass(uw_object):
         (:meth:`_essential_datum_sensitivity`), which for a saddle point
         needs the pressure adjoint ``lam`` as well, and the misfit's own
         dual on every node, ``misfit_dual``, where the misfit reads the
-        prescribed values.
+        prescribed values. A parameter in a Stokes Nitsche datum needs
+        ``lam`` too: it enters the condition's continuity-row term, which is
+        tested against the pressure adjoint, and ``sensitivity`` refuses
+        without it.
         """
-        total = float(uw.maths.Integral(self.mesh, self.adjoint_integrand(mu, wrt)).evaluate())
+        from underworld3.adjoint import integral
+        total = integral(self.mesh, self.adjoint_integrand(mu, wrt))
         total += self._essential_datum_sensitivity(mu, wrt, lam, misfit_dual)
-        # A parameter that enters through a natural condition — a prescribed
-        # traction or flux — has a facet part: (d bd_F0 / dm) . mu on that boundary.
+        # A parameter that enters through a natural or Nitsche condition has a
+        # facet part, from every boundary term the condition assembles: the
+        # value term fn_f tested against mu, and the flux term fn_F tested
+        # against grad(mu). Reading fn_f alone missed a Nitsche condition's
+        # symmetric term: a datum imposed by Nitsche then had the wrong sign
+        # (#1143). A Stokes Nitsche condition's continuity-row term fn_p
+        # (assembled on the pressure field, #1072) is tested against the
+        # pressure adjoint lam.
         import sympy
         mu_sym = mu.sym
+        comps = getattr(mu, "num_components", 1)
+        cdim = self.mesh.cdim
+        grad_mu = None
         for bc in (getattr(self, "natural_bcs", None) or []):
             fn = getattr(bc, "fn_f", None)
-            if fn is None:
-                continue
-            d = diff_wrt_field(self._peel_except(sympy.Matrix(fn), wrt), wrt)
-            if d.is_zero_matrix:
-                continue
-            values = list(d)
-            comps = getattr(mu, "num_components", 1)
-            integrand = sum(values[i] * mu_sym[i] for i in range(min(len(values), comps)))
-            total += float(uw.maths.BdIntegral(self.mesh, integrand, bc.boundary).evaluate())
+            if fn is not None:
+                d = diff_wrt_field(self._peel_except(sympy.Matrix(fn), wrt), wrt)
+                if not d.is_zero_matrix:
+                    values = list(d)
+                    integrand = sum(values[i] * mu_sym[i] for i in range(min(len(values), comps)))
+                    total += integral(self.mesh, integrand, bc.boundary)
+            flux = getattr(bc, "fn_F", None)
+            if flux is not None:
+                dF = sympy.Matrix(diff_wrt_field(self._peel_except(sympy.Matrix(flux), wrt), wrt))
+                if not dF.is_zero_matrix:
+                    if grad_mu is None:
+                        grad_mu = (sympy.Matrix(self.mesh.vector.gradient(mu_sym[0])).reshape(1, cdim)
+                                   if comps == 1 else sympy.Matrix(self.mesh.vector.jacobian(mu_sym)))
+                    dF = dF.reshape(grad_mu.shape[0], grad_mu.shape[1])
+                    integrand = sum(dF[c, k] * grad_mu[c, k]
+                                    for c in range(grad_mu.shape[0]) for k in range(grad_mu.shape[1]))
+                    total += integral(self.mesh, integrand, bc.boundary)
+            cont = getattr(bc, "fn_p", None)
+            if cont is not None:
+                dp = diff_wrt_field(self._peel_except(sympy.Matrix(cont), wrt), wrt)
+                if not dp.is_zero_matrix:
+                    # Decided from the condition and the arguments alone, the
+                    # same on every rank.
+                    # A tangential datum with the default (field) normal reaches
+                    # this too: n.d is zero in value but not symbolically, so the
+                    # derivative cannot be shown zero here. Passing lam gives the
+                    # right answer in every case.
+                    if lam is None:
+                        name = getattr(wrt, "name", None) or str(wrt)
+                        raise ValueError(
+                            f"sensitivity: {name} enters the continuity-row term of the "
+                            f"Nitsche condition on {bc.boundary!r}, which is tested against "
+                            "the pressure adjoint: pass lam=, the pressure part of the "
+                            "adjoint_solve target. (A tangential datum with the default "
+                            "normal also needs it: its continuity-row derivative is zero in "
+                            "value but not symbolically.)")
+                    total += integral(self.mesh, list(dp)[0] * lam.sym[0], bc.boundary)
+        # The volume continuity term (a saddle point's PF0, e.g. Stokes
+        # ``constraints``) is tested against the pressure adjoint lam (#1161).
+        pf0 = getattr(self, "PF0", None)
+        if pf0 is not None:
+            dpf = diff_wrt_field(self._peel_except(sympy.Matrix(pf0.sym), wrt), wrt)
+            if not sympy.Matrix(dpf).is_zero_matrix:
+                if lam is None:
+                    name = getattr(wrt, "name", None) or str(wrt)
+                    raise ValueError(
+                        f"sensitivity: {name} enters the continuity term of this solver, "
+                        "which is tested against the pressure adjoint: pass lam=, the "
+                        "pressure part of the adjoint_solve target.")
+                total += integral(self.mesh, list(sympy.Matrix(dpf))[0] * lam.sym[0])
+        # The datum of an add_constraint_bc multiplier condition is tested
+        # against the multiplier's adjoint, which sensitivity is not given:
+        # refused by name rather than dropped (#1161).
+        for cbc in (getattr(self, "_block_constraint_bcs", None) or []):
+            datum = sympy.Matrix([cbc.g]) if not isinstance(cbc.g, sympy.MatrixBase) else cbc.g
+            if not sympy.Matrix(diff_wrt_field(self._peel_except(datum, wrt), wrt)).is_zero_matrix:
+                name = getattr(wrt, "name", None) or str(wrt)
+                raise NotImplementedError(
+                    f"sensitivity: {name} enters the datum {cbc.g} of the add_constraint_bc "
+                    f"condition on {cbc.boundary!r}. Its part of the gradient is tested "
+                    "against the constraint multiplier's adjoint, which is not computed "
+                    "yet, so it is refused rather than left out (#1161).")
         return total
 
     def _constraint_mechanisms(self):
@@ -2954,6 +3635,7 @@ class SolverBaseClass(uw_object):
             "rotated_freeslip": list(getattr(self, "_rotated_freeslip_bcs", None) or []),
             "fault_contact": list(getattr(self, "_fault_contact_faults", None) or []),
             "multipliers": list(getattr(self, "_multipliers", None) or []),
+            "coupled_essential": list(getattr(self, "_coupled_essential_bcs", None) or []),
         }
 
     #: The terms this solver is given, as ``(attribute, description)`` pairs,
@@ -3152,6 +3834,22 @@ class SolverBaseClass(uw_object):
                 "text": str(expression),
             }
             forms[name]["where"] = unpack(expression, 1, seen)
+        # A coupled volume field's own equation (add_coupled_field), solved with
+        # these: part of what the solver solves.
+        for coupled in getattr(self, "_coupled_fields", None) or []:
+            fname = getattr(coupled.field, "clean_name", coupled.field.name)
+            for part, expression in (("F0", coupled.F0), ("F1", coupled.F1),
+                                     ("momentum flux", coupled.momentum_flux)):
+                if expression is None:
+                    continue
+                key = f"{fname}: {part}"
+                forms[key] = {
+                    "symbol": f"{part}[{fname}]",
+                    "description": f"coupled field {fname}, solved with the flow",
+                    "latex": sympy.latex(expression),
+                    "text": str(expression),
+                }
+                forms[key]["where"] = unpack(expression, 1, seen)
 
         mechanisms = self._constraint_mechanisms()
         conditions = []
@@ -3182,6 +3880,15 @@ class SolverBaseClass(uw_object):
                 "latex": sympy.latex(value) if value is not None else r"\mathbf{u}\cdot\hat{\mathbf{n}} = 0",
                 "text": str(value) if value is not None else "u . n = 0",
                 "normal": "mesh" if normal is None else str(normal),
+            })
+        for field, bc in mechanisms["coupled_essential"]:
+            function = getattr(bc, "fn", None)
+            conditions.append({
+                "mechanism": "coupled_essential",
+                "type": f"dirichlet on {getattr(field, 'clean_name', field.name)}",
+                "boundary": str(getattr(bc, "boundary", "?")),
+                "latex": sympy.latex(function) if function is not None else None,
+                "text": str(function) if function is not None else None,
             })
         for fault in mechanisms["fault_contact"]:
             conditions.append({
@@ -3254,11 +3961,31 @@ class SolverBaseClass(uw_object):
             from underworld3.utilities.rotated_bc import _destroy_rotated_linear_cache
             _destroy_rotated_linear_cache(cache)
 
-    def _reset(self):
+    @property
+    def reset(self):
+        """Scoped resets of this solver: ``solver.reset.conditions()``,
+        ``.nullspace()`` (Stokes family), ``.discretisation()`` and ``.all()``.
+        ``solver.reset.scopes`` lists them. See :class:`SolverReset`."""
+        return SolverReset(self)
 
+    def _reset(self):
+        """Deprecated: use ``solver.reset.all()`` (or a narrower scope).
+
+        Kept as an alias of ``reset.all()``: what its callers mean, a new
+        boundary-value problem on the same solver and fields. It used to clear
+        only the essential and natural conditions and the discretisation, and
+        kept the rotated and constraint conditions and the Stokes nullspace
+        objects of the problem it tore down (#1169)."""
+        import warnings
+        warnings.warn(
+            "solver._reset() is deprecated: use solver.reset.all() to pose a new "
+            "problem, or a narrower scope (solver.reset.scopes lists them)",
+            FutureWarning, stacklevel=2)
+        self.reset.all()
+
+    def _reset_discretisation(self):
+        """Drop the DM, its hierarchy and the SNES; the next solve rebuilds them."""
         self._reset_rotated_solver_cache()
-        self.natural_bcs = []
-        self.essential_bcs = []
         # A teardown means the next solve is a different discrete problem: a resume
         # anchor from the old problem's ||F0|| must not survive into it.
         self._resume_abs_target = None
@@ -3272,15 +3999,28 @@ class SolverBaseClass(uw_object):
             self.snes = None
 
         if self.dm is not None:
+            # The field split's index sets and sub-DMs are the old DM's.
+            for is_set, subdm in (getattr(self, "_subdict", None) or {}).values():
+                is_set.destroy()
+                subdm.destroy()
+            self._subdict = {}
+
             for coarse_dm in self.dm_hierarchy:
                 coarse_dm.destroy()
 
             self.dm = None
             self.dm_hierarchy = [None]
 
-        self.is_setup = False
+        # The nullspace objects are numbered on the DM just dropped. _build forgets
+        # them only when it finds a DM to tear down, which after this it does not,
+        # so a solve through conditions() or discretisation() used them on the new
+        # numbering: #1169 again (reason -6, PETSc error 75, a hang at np 3).
+        if hasattr(self, "_reset_stokes_nullspace"):
+            self._reset_stokes_nullspace()
+        if hasattr(self, "_constant_nullspace_obj"):
+            self._constant_nullspace_obj = None
 
-        return
+        self.is_setup = False
 
     @property
     def solve_report(self):
@@ -3492,6 +4232,17 @@ class SolverBaseClass(uw_object):
             except (AttributeError, TypeError):
                 # Sanctioned: no alpha container (never built); the start value stands
                 pass
+        # A continuation solve resets alpha to 0 after it ends (a clean Picard
+        # tangent for the next step), so the live alpha read above is not where
+        # this solve finished. Its own record is, and the iterations by tangent
+        # are the breakdown the report otherwise loses: whether the frozen stage
+        # found the basin or ran out (#778). Reset per solve in
+        # _plan_picard_warmup, so a previous solve's stages are never reported.
+        stages = getattr(self, "_continuation_stages", None)
+        if stages and "tangent" in config:
+            config["tangent"]["alpha_end"] = float(stages["final_alpha"])
+            config["tangent"]["stages"] = dict(stages)
+        self._note_hierarchy_build(config)
         _kcfg = config.get("ksp")
         # Only once a linear solve has run: before that the PC is not set up, and
         # PCFieldSplitGetSubKSP errors — printing to stderr even when caught (measured on
@@ -3534,6 +4285,24 @@ class SolverBaseClass(uw_object):
         self._record_solve_outcome(report)
         return report
 
+    def _note_hierarchy_build(self, config):
+        """Add to a report's ``config`` what the custom multigrid hierarchy's
+        install did to its coarse levels: coarse unknowns sharing their fine
+        images with others, merged exactly where a coarse level is not nested
+        in the level above (#1101). A note of the build, not a preconditioner
+        fallback: the hierarchy requested is the one installed."""
+        merged = getattr(self, "_mg_merged_coarse_unknowns", None)
+        if merged and merged["levels"]:
+            config["multigrid_hierarchy"] = {
+                "merged_coarse_unknowns": dict(merged["levels"]),
+                "installs_with_merges": merged["installs_with_merges"]}
+        # coarse fault copies the split-level transfer's repair left weak
+        # (#1120): a coarse level that does not follow the fine one's move
+        unrepaired = getattr(self, "_mg_unrepaired_fault_copies", None)
+        if unrepaired:
+            config.setdefault("multigrid_hierarchy", {})[
+                "unrepaired_fault_copies"] = dict(unrepaired)
+
     def _capture_rotated_report(self, info):
         """Record a SolveReport for a rotated-free-slip solve, which runs its own
         ``ksp.solve()`` on the rotated operator (``utilities/rotated_bc.py``) and never
@@ -3573,11 +4342,16 @@ class SolverBaseClass(uw_object):
         config = dict(tangent=dict(consistent_jacobian=self.consistent_jacobian,
                                    newton_pressure_coupling=self.newton_pressure_coupling,
                                    path="rotated_freeslip"))
+        # the Picard warm-up the loop took, under the key the standard path uses
+        picard_steps = int((info or {}).get("picard_steps") or 0)
+        if picard_steps:
+            config["tangent"]["picard_warmup_its"] = picard_steps
         try:
             self._snapshot_model_facts(config)
         except Exception:
             # Sanctioned: formulation facts are a record; none is recorded on failure
             pass
+        self._note_hierarchy_build(config)
         self._emit_solve_notes(config.pop("_warnings", ()))
         report = SolveReport(
             reason=reason, reason_str=ksp_reason_string(reason), converged=converged,
@@ -3663,6 +4437,11 @@ class SolverBaseClass(uw_object):
         if self._instrumentation is None:
             from underworld3.systems.solver_health import SolverInstrumentation
             self._instrumentation = SolverInstrumentation()
+            # Its callbacks on the KSPs hold it, and it holds the KSPs: a cycle
+            # through PETSc that Python's collector cannot see. _reset breaks it
+            # when the SNES is torn down; a solver that is simply dropped needs
+            # it broken when it is collected, or its KSP tree stays (#1041).
+            weakref.finalize(self, self._instrumentation.release).atexit = False
         return self._instrumentation
 
     def estimate_difficulty(self, max_nl_its, *, warm=True, **solve_kwargs):
@@ -3950,6 +4729,184 @@ class SolverBaseClass(uw_object):
         -14: ("DIVERGED_OBJECTIVE_NANORINF", "Objective is Not-a-Number or infinite"),
     }
 
+    def _warn_on_capped_sub_solves(self):
+        """Warn when a fieldsplit sub-solve of this solve stopped at its iteration cap
+        (#585, #625).
+
+        PETSc does not count a sub-KSP that stops at its cap (``DIVERGED_ITS``) as a
+        failure, so the outer solve can converge while the block never solved: the
+        Schur operator is applied through the velocity solve, and a capped velocity
+        block hands the pressure Krylov an operator that moves between applications.
+        The count is in ``solve_report.sub[name].capped``; this says so at solve time,
+        one warning per capped block. The message names the block and its cap only,
+        and is attributed to the user's ``solve()`` line, so Python's warning filter
+        shows it once per block and call site in a time loop; the counts stay in the
+        report. Not during a bounded difficulty probe, whose caps are the point. Rank 0
+        warns, after the solve has recorded its status on every rank; nothing
+        collective. The native path only: the rotated loop reports its sub-solves in
+        its own diagnostics (#625)."""
+        report = getattr(self, "_solve_report", None)
+        if report is None or self._difficulty_probe:
+            return
+        for name, sub in (getattr(report, "sub", None) or {}).items():
+            if not getattr(sub, "capped", 0):
+                continue
+            cap = None
+            try:
+                for _sk in self.snes.getKSP().getPC().getFieldSplitSubKSP():
+                    if (_sk.getOptionsPrefix() or "").endswith(f"fieldsplit_{name}_"):
+                        cap = _sk.getTolerances()[3]
+            except Exception:
+                pass
+            block = self._sub_solve_block_label(name)
+            with uw.selective_ranks(0) as selected:
+                if selected:
+                    _warn_from_caller(
+                        f"{type(self).__name__}: the {block} sub-solve stopped at its "
+                        f"iteration cap{f' ({cap})' if cap is not None else ''} without "
+                        f"converging, so the solve's convergence does not mean that block "
+                        f"solved. Counts in solve_report.sub[{name!r}].capped. A higher "
+                        f"fieldsplit_{name}_ksp_max_it helps only a block that converges "
+                        f"slowly; one that stagnates needs a better preconditioner "
+                        f"(#585, #625).", RuntimeWarning)
+
+    def _warn_on_capped_rotated_sub_solves(self, info):
+        """The rotated free-slip loop's counterpart of
+        :meth:`_warn_on_capped_sub_solves` (#625). The loop solves its own
+        fieldsplit-Schur KSP, and counts the applications of each sub-solve that
+        stopped at its cap over the whole solve (``info["sub_capped"]``). One
+        warning per capped block, attributed to the user's ``solve()`` line. Rank 0
+        warns; the counts are the same on every rank, and nothing is collective."""
+        capped = (info or {}).get("sub_capped") or {}
+        for block, count in capped.items():
+            if not count:
+                continue
+            with uw.selective_ranks(0) as selected:
+                if selected:
+                    _warn_from_caller(
+                        f"{type(self).__name__}: the rotated free-slip {block} sub-solve "
+                        f"stopped at its iteration cap without converging, in {count} "
+                        f"application(s), so the solve's convergence does not mean that "
+                        f"block solved. Counts in _rotated_freeslip_info['sub_capped'] "
+                        f"(#625).", RuntimeWarning)
+
+    def _refuse_unfactorable_pressure_preconditioner(self):
+        """Raise on every rank when the solve failed because the pressure block's
+        preconditioner hit a zero pivot (#1059); and make the next solve rebuild a
+        preconditioner that failed.
+
+        The pressure block's preconditioner matrix is the pressure mass matrix
+        divided by the viscosity, so its entries scale as element size over
+        viscosity. PETSc's LU and ILU treat a pivot below an ABSOLUTE tolerance
+        (``_PETSC_ZERO_PIVOT``) as zero: with the viscosity large everywhere (a model
+        in raw SI units) or across a large contrast, the factorisation fails, the
+        solve stops, and the fields look like a solution. A warning is not enough.
+
+        Only a failure the matrix explains is refused: the pressure PC failed with a
+        zero pivot, or with a sub-preconditioner error (GASM reports its ILU blocks'
+        zero pivots that way) while its smallest diagonal entry is within
+        ``_PIVOT_SUSPECT`` of the tolerance. Any other failure keeps the diverged-solve
+        warning. Collective: reached on every rank, since the SNES reason is global;
+        the flags are reduced and the diagonal extremes are global reductions."""
+        if self.snes.getConvergedReason() >= 0:
+            return
+        from petsc4py import PETSc
+        ksp = self.snes.getKSP()
+        # A PC that failed keeps its failed state: the next solve on this solver
+        # failed again at iteration 0 with a healthy matrix, until a setup was
+        # forced. The KSP reason is global, so every rank sets the flag alike.
+        if ksp.getConvergedReason() == PETSc.KSP.ConvergedReason.DIVERGED_PCSETUP_FAILED:
+            self._rebuild_after_pc_failure = True
+        zero_pivot = (PETSc.PC.FailedReason.FACTOR_STRUCT_ZEROPIVOT,
+                      PETSc.PC.FailedReason.FACTOR_NUMERIC_ZEROPIVOT,
+                      PETSc.PC.FailedReason.SUBPC_ERROR)
+        pressure = None
+        try:
+            for sub in ksp.getPC().getFieldSplitSubKSP():
+                if (sub.getOptionsPrefix() or "").endswith("fieldsplit_pressure_"):
+                    pressure = sub
+        except Exception:
+            pressure = None
+        failed = int(pressure is not None
+                     and pressure.getPC().getFailedReason() in zero_pivot)
+        if not uw.mpi.comm.allreduce(failed, op=uw.MPI.MAX):
+            return
+        # Every rank has the same split, so either every rank found the pressure
+        # block or none did; then the reductions below are skipped everywhere.
+        if not uw.mpi.comm.allreduce(int(pressure is not None), op=uw.MPI.MIN):
+            return
+        diagonal = pressure.getOperators()[1].getDiagonal()
+        diagonal.abs()
+        smallest = diagonal.min()[1]
+        largest = diagonal.max()[1]
+        if smallest > _PIVOT_SUSPECT * _PETSC_ZERO_PIVOT:
+            return                  # not the matrix's scale: the warning stands
+        iterations = self.snes.getIterationNumber()
+        held = "the initial guess" if iterations == 0 else "the last iterate"
+        head = (
+            f"{type(self).__name__}: the pressure block's preconditioner could not be "
+            f"factored (a zero pivot), so the solve stopped at iteration {iterations} "
+            f"and the fields hold {held}. That matrix is the pressure mass matrix "
+            f"divided by the viscosity, and PETSc's factorisation treats pivots below "
+            f"{_PETSC_ZERO_PIVOT:.2g} as zero; its diagonal runs from {smallest:.3g} to "
+            f"{largest:.3g}. Where the limit falls depends on the element size as well "
+            f"as the viscosity. ")
+        if largest <= _RESCALABLE_SPAN * smallest:
+            remedy = (
+                f"The entries span a factor of {largest / smallest:.2g}, which one "
+                f"rescaling brings into range: the viscosity is too large as a whole, "
+                f"as in a model in raw SI units. Give the model reference quantities "
+                f"(uw.get_default_model().set_reference_quantities(...), see the "
+                f"units-system guide), so the viscosity it solves with is of order one.")
+        else:
+            remedy = (
+                f"The entries span a factor of {largest / smallest:.2g}: a viscosity "
+                f"contrast wider than one rescaling brings into range, which reference "
+                f"quantities cannot remove, since they rescale every viscosity together. Setting solver.petsc_options["
+                f"'fieldsplit_pressure_sub_pc_factor_zeropivot'] = 0 lets this "
+                f"factorisation through, but a contrast this large can then defeat the "
+                f"velocity multigrid as well (1e12 on a unit box needed a direct "
+                f"velocity solve, fieldsplit_velocity_pc_type = 'lu'); a smaller "
+                f"contrast is the robust remedy. Whether these should be defaults is "
+                f"open.")
+        raise RuntimeError(head + remedy + " (#1059)")
+
+    def _warn_on_diverged_solve(self):
+        """Warn when the solve diverged (#1059). The printed notice of
+        ``_warn_on_divergence`` is easy to miss in a run's output, and a script carries
+        on with whatever the fields hold, which after a failure at iteration 0 is the
+        initial guess (u = 0 for a cold start). The message names the solver and the
+        reason only, so the warning filter shows it once per reason and call site.
+        Not for the stop a bounded difficulty probe asks for (DIVERGED_MAX_IT). Rank 0
+        warns; nothing collective."""
+        reason = self.snes.getConvergedReason()
+        if reason >= 0 or (self._difficulty_probe and reason == -5):
+            return
+        _entry = self._convergence_reasons.get(reason)
+        reason_str = _entry[0] if _entry is not None else f"UNKNOWN({reason})"
+        held = ("the initial guess" if self.snes.getIterationNumber() == 0
+                else "the last iterate")
+        with uw.selective_ranks(0) as selected:
+            if selected:
+                _warn_from_caller(
+                    f"{type(self).__name__}: the solve diverged ({reason_str}) and its "
+                    f"fields hold {held}. solver.solve_report records the solve "
+                    f"(#1059).", RuntimeWarning)
+
+    def _sub_solve_block_label(self, name):
+        """The block a fieldsplit sub-solve ``name`` solves, in words. A solver that
+        splits by DM field index names its blocks "0", "1", ...; the label then lists
+        the fields grouped in it (a constrained solve's block 1 is the pressure and
+        its multipliers, solved as one Schur block)."""
+        if not str(name).isdigit():
+            return f"{name}"
+        try:
+            ids = [int(i) for i in str(self.petsc_options[f"pc_fieldsplit_{name}_fields"]).split(",")]
+            fields = [self.dm.getField(i)[0].getName() for i in ids]
+        except Exception:
+            return f"field-{name}"
+        return f"field-{name} ({' + '.join(fields)})"
+
     def _warn_on_divergence(self, phase="solve"):
         """Check SNES convergence and warn on genuine divergence.
 
@@ -4011,7 +4968,7 @@ class SolverBaseClass(uw_object):
         is a number is held as a symbol of its own before the term is unwrapped, so a
         lid ramped up from zero, or a Robin ambient set later, counts from the start
         (the value can change without a rebuild; read by value, a datum that was zero
-        when first read stayed "no datum": hyperion's review, M1). An expression whose
+        when first read stayed "no datum"). An expression whose
         value at rest cannot be decided counts too. Read once per set of boundary
         terms, keyed on the terms' hashes: an expression re-pointed in place between
         the unknown and a constant (``E.sym = ...``) keeps its hash, so the verdict is
@@ -4179,8 +5136,8 @@ class SolverBaseClass(uw_object):
             # A preconditioned norm is scaled by its first ratio to ||b||, which need
             # not hold as the iteration goes; the true residual decides. Stopping on
             # the estimate alone left the true residual above the floor and cost
-            # Newton a step (test_0009, a warm nonlinear Poisson: hyperion's review,
-            # M2). Every rank reaches this test with the same rnorm. COLLECTIVE.
+            # Newton a step (test_0009, a warm nonlinear
+            # Poisson). Every rank reaches this test with the same rnorm. COLLECTIVE.
             r = ksp.buildResidual()
             true = r.norm()
             r.destroy()
@@ -4230,6 +5187,30 @@ class SolverBaseClass(uw_object):
         self._convergence_reference = {"F_x0": F_x0, "F_0": F_0, "F_ref": F_ref,
                                        "target": target, "linear_floor": floor}
         return saved
+
+    def _refuse_a_separate_preconditioner_matrix(self):
+        """Raise if the SNES has a preconditioner matrix apart from its Jacobian
+        while natural BCs are registered (#1070).
+
+        The scalar, vector and multi-component solvers register a natural BC's
+        boundary Jacobian on the Jacobian only, because their Jacobian and
+        preconditioner are one matrix (#1065). A separate preconditioner matrix
+        would get no boundary term, and under ``-snes_mf_operator`` the boundary
+        assembly writes into the matrix-free operator and fails with PETSc error 56.
+        """
+        if not self.natural_bcs:
+            return
+        self.snes.setUp()
+        jacobian = self.snes.getJacobian()
+        J, P = jacobian[0], jacobian[1]
+        if J is None or P is None or J.handle == P.handle:
+            return
+        raise RuntimeError(
+            f"{type(self).__name__}: the SNES assembles its Jacobian and its "
+            f"preconditioner into two matrices (Jacobian type {J.getType()!r}, "
+            f"for example under -snes_mf_operator), but this solver puts the "
+            f"natural-BC terms into the Jacobian only, so the preconditioner would "
+            f"miss them (#1070). Remove the option or the separate matrix.")
 
     def _snes_solve_with_retries(self, gvec, divergence_retries=0, verbose=False):
         """Call self.snes.solve(None, gvec) with warm-start retries on divergence.
@@ -4286,6 +5267,7 @@ class SolverBaseClass(uw_object):
         #     rtol*||F_restart||, so it fires first — no need to zero rtol. So a chunked
         #     start/stop/restart terminates at the same point an uninterrupted solve would.
         # Tolerances are saved and restored so nothing leaks into later solves.
+        from underworld3.utilities import custom_mg
         _probe = bool(self._difficulty_probe)
         _warm = int(getattr(self, "_pending_picard", 0) or 0)
         self._pending_picard = 0
@@ -4341,6 +5323,12 @@ class SolverBaseClass(uw_object):
             # report behind for recovery logic to misread. bounded=True marks a report
             # produced under an estimate_difficulty cap.
             self._capture_solve_report(bounded=_probe)
+            # A custom-P install's FAC keys leave the options database once this
+            # solve has set the levels up from them (#1019). Not collective.
+            custom_mg._release_fac_keys(self)
+        # What a reinstall dropped is destroyed here, collectively, after a solve
+        # that returned on every rank (#1020).
+        custom_mg._free_after_install(self)
 
     def _picard_warmup(self, gvec, n, count_against_cap=False, verbose=False):
         """Take ``n`` Picard steps — Newton iterations with the FROZEN tangent — in place,
@@ -4552,6 +5540,7 @@ class SolverBaseClass(uw_object):
                     ):
 
         self._check_expression_meshes()
+        self._refuse_dimensional_function_arguments()
         if self._materials is not None:
             self._materials.check()
 
@@ -4657,22 +5646,24 @@ class SolverBaseClass(uw_object):
             self.snes.destroy()
             self.snes = None
 
+        # The cached field index sets (Stokes specific but safe to check here)
+        # describe the section of the DM being replaced. They go whether or not
+        # that DM is still here: ``_reset()`` drops the DM and leaves them.
+        if hasattr(self, "_pressure_is") and self._pressure_is is not None:
+            self._pressure_is.destroy()
+            self._pressure_is = None
+        if hasattr(self, "_velocity_is") and self._velocity_is is not None:
+            self._velocity_is.destroy()
+            self._velocity_is = None
+
+        if getattr(self, "_multiplier_is", None):
+            for mis in self._multiplier_is.values():
+                mis.destroy()
+            self._multiplier_is = {}
+
         if self.dm is not None:
             if verbose and uw.mpi.rank == 0:
                 print(f"Destroy solver DM hierarchy", flush=True)
-
-            # Clean up field decomposition cache (Stokes specific but safe to check here)
-            if hasattr(self, "_pressure_is") and self._pressure_is is not None:
-                self._pressure_is.destroy()
-                self._pressure_is = None
-            if hasattr(self, "_velocity_is") and self._velocity_is is not None:
-                self._velocity_is.destroy()
-                self._velocity_is = None
-
-            if getattr(self, "_multiplier_is", None):
-                for mis in self._multiplier_is.values():
-                    mis.destroy()
-                self._multiplier_is = {}
 
             if hasattr(self, "_subdict") and self._subdict:
                 for name, (is_set, subdm) in self._subdict.items():
@@ -4841,73 +5832,179 @@ class SolverBaseClass(uw_object):
         label: string
             The label name to apply the BC. To find a label/boundary name run something like
             mesh.view()
+        A quantity in an essential condition on a field with units must have the
+        field's dimension, or it is refused; on a field without units it is not
+        checked, and is converted to model units.
         components: array_like, single int value or None.
             (optional) tuple, or int of active conds components to use. Use 'None' for all conds to be used.
             If 'None' and components in 'cond' equal sympy.oo or -sympy.oo those components won't be used.
             eg. For the 3D example cond = (2, 5, 1.2), components = (1,2) the x components is ignored and uncontrainted.
+
+        A value that is refused on any rank is refused on every rank, with the
+        same message, before anything is recorded: a value computed from
+        rank-local data can differ by rank, and a refusal on one rank alone left
+        the others in the solve's collectives (#1350).
         """
+        try:
+            record, error = self._condition_on_this_rank(f_id, c_type, conds, label,
+                                                         components), None
+        except Exception as refused:        # agreed below and raised on every rank
+            record, error = None, refused
+        _refuse_on_every_rank(error)
+        bcs, bc = record
+        bcs.append(bc)
+        # a condition was added: the solver rebuilds (a refused call above
+        # leaves it as it was)
+        self.is_setup = False
+
+    def _condition_on_this_rank(self, f_id, c_type, conds, label, components=None):
+        """``add_condition`` on this rank: the list to record in, and the condition,
+        or the refusal. Not collective."""
         if not isinstance(f_id, int):
             raise TypeError("Error: f_id argument must be of type 'int' representing the solver's fields")
 
         if c_type not in ['dirichlet', 'neumann']:
             raise ValueError("'c_type' unknown. Value must be either 'dirichlet' or 'neumann'")
 
-        self.is_setup = False
+        written = conds                 # as the caller wrote it, for the messages
         import numpy as np
         import underworld3 as uw
 
         # process conds and error check
+        #
+        # A quantity (uw.quantity, or a pint Quantity) is a number with units.
+        # In a model with reference quantities the condition is applied in
+        # model units, so the quantity is non-dimensionalised, as the body force
+        # is: 5 mm/yr against a 10 mm/yr reference is 0.5. Its SI magnitude
+        # (1.6e-10 m/s) read as a model value was 3e9 off (#1238). Without
+        # reference quantities, or in a dimension the model has no reference
+        # for, the model works in SI, and the SI magnitude is the value.
+        units_model = uw.get_default_model().has_units()
+        components_given = components is not None   # the deprecated components= form
+        from_quantity = set()       # entries given as quantities: not plain numbers
+        n_values = len(conds) if isinstance(conds, (tuple, list)) else 1
+
+        def quantity_value(q, index):
+            import pint
+            if isinstance(q, pint.Quantity):
+                q = uw.quantity(q.magnitude, str(q.units))
+            si = q._pint_qty.to_base_units()
+            if np.ndim(si.magnitude) == 0 and np.isinf(si.magnitude):
+                # uw.quantity(inf, "m/s") is not finite; it was a free marker
+                where = f" component {index}" if n_values > 1 else ""
+                raise ValueError(
+                    f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
+                    f"condition on '{label}'{where}: the value {q} is not finite. Mark a "
+                    f"free component with None (or sympy.oo).")
+            if np.ndim(si.magnitude) == 0 and si.magnitude != si.magnitude:
+                # uw.quantity(nan, "K") (#1350); add_condition agrees it
+                where = f" component {index}" if n_values > 1 else ""
+                raise ValueError(
+                    f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
+                    f"condition on '{label}'{where}: the value {q} is not a real number.")
+            from_quantity.add(index)
+            if c_type == 'dirichlet':
+                # The value of an essential condition is a value of the field: on
+                # a field with units its dimension must be the field's. 1 MPa on
+                # a velocity wall is refused, not converted to a believable
+                # number (0.0316) in the wrong units.
+                field = (self.Unknowns.u if f_id == 0
+                         else getattr(self.Unknowns, "p", None) if f_id == 1 else None)
+                field_units = getattr(field, "units", None)
+                if field_units is not None:
+                    # the unit itself, not 1 * unit: an offset unit (degC)
+                    # cannot be multiplied
+                    field_dim = uw.units(str(field_units)).dimensionality
+                    if si.dimensionality != field_dim:
+                        where = (f" component {index}" if n_values > 1 else "")
+                        # the field's dimension after its units, unless they read
+                        # alike ("dimensionless, dimensionless")
+                        field_is = (f"{field_units}" if str(field_dim) == str(field_units)
+                                    else f"{field_units}, {field_dim}")
+                        raise ValueError(
+                            f"essential (Dirichlet) condition on '{label}'{where}: the "
+                            f"value {q} has the dimension {si.dimensionality}, and the "
+                            f"field '{getattr(field, 'name', field)}' is in {field_is}. "
+                            f"Give the value in the field's units.")
+            if not units_model or not uw.is_nondimensional_scaling_active():
+                # without reference quantities, or with the model's scaling
+                # switched off (uw.use_nondimensional_scaling(False)), fields run
+                # unscaled, in SI, and the SI magnitude is the model value
+                return si.magnitude
+            try:
+                uw.get_default_model().get_scale_for_dimensionality(si.dimensionality)
+            except ValueError:
+                # The model has no reference for this dimension (a temperature
+                # with only length, mass and time given): a field in it runs at
+                # scaling coefficient 1, in SI (it warns when made), so the SI
+                # magnitude is the model value, as before.
+                return si.magnitude
+            nd = uw.non_dimensionalise(q)
+            return float(nd.magnitude if hasattr(nd, "magnitude") else nd)
+
+        def is_quantity(x):
+            # a quantity with units (uw.quantity(0.5) has none: it is its number)
+            import pint
+            return (isinstance(x, pint.Quantity)
+                    or (isinstance(x, uw.function.quantities.UWQuantity)
+                        and getattr(x, "_pint_qty", None) is not None))
+
+        def not_a_number(x, where):
+            """True (np.bool_) and a string are not numbers; True was taken as 1,
+            and a string failed only when the JIT compiled. A float or numpy
+            infinity is not finite: it was read as a free component, silently
+            ((0, float('inf'))). The free markers are None and sympy.oo."""
+            if isinstance(x, np.ndarray) and x.ndim == 0:
+                x = x.item()
+            if isinstance(x, (float, np.floating)) and np.isinf(x):
+                raise ValueError(
+                    f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
+                    f"condition on '{label}'{where}: the value {x} is not finite. Mark a free "
+                    f"component with None (or sympy.oo).")
+            if isinstance(x, (bool, np.bool_)) or isinstance(x, str):
+                kind = "a boolean" if not isinstance(x, str) else "a str"
+                raise ValueError(
+                    f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
+                    f"condition on '{label}'{where}: the value {x!r} is {kind}, not a number.")
+
+        if not isinstance(conds, (tuple, list, str)):
+            not_a_number(conds, "")         # a lone string meets "Unsupported BC conds"
         if isinstance(conds, (tuple, list)):
-            # remove all None for sympy.oo, and handle UWQuantity/Pint Quantity objects
+            # None is a free component (sympy.oo); a quantity becomes its value
             processed_conds = []
-            for x in conds:
+            for index, x in enumerate(conds):
+                not_a_number(x, f" component {index}" if n_values > 1 else "")
+                if isinstance(x, (complex, np.complexfloating)) and x.imag == 0:
+                    x = float(x.real)                # 1+0j is 1: it meets the checks below
                 if x is None:
                     processed_conds.append(sympy.oo)
+                elif is_quantity(x):
+                    processed_conds.append(quantity_value(x, index))
                 elif isinstance(x, uw.function.quantities.UWQuantity):
-                    # Convert UWQuantity to SI base units (dimensionless number)
-                    if hasattr(x, '_pint_qty'):
-                        # Use Pint to convert to base units (m, s, kg, etc.)
-                        base_qty = x._pint_qty.to_base_units()
-                        processed_conds.append(base_qty.magnitude)
-                    else:
-                        # Fallback: use the value as-is
-                        processed_conds.append(x.value)
-                elif hasattr(x, 'magnitude') and hasattr(x, 'units'):
-                    # Direct Pint Quantity (from 300 * uw.units("K"))
-                    import pint
-                    if isinstance(x, pint.Quantity):
-                        base_qty = x.to_base_units()
-                        processed_conds.append(base_qty.magnitude)
-                    else:
-                        processed_conds.append(x)
+                    processed_conds.append(x.value)
                 else:
                     processed_conds.append(x)
             conds = processed_conds
-        elif isinstance(conds, float):
+        elif isinstance(conds, (float, int, np.floating, np.integer)):
             conds = (conds,)
-        elif isinstance(conds, int):
-            conds = (conds,)
+        elif isinstance(conds, np.ndarray) and conds.ndim == 0:
+            conds = (conds.item(),)         # a 0-d array is its number
+        elif isinstance(conds, (complex, np.complexfloating)) and conds.imag == 0:
+            conds = (float(conds.real),)    # 1+0j is 1, as in a tuple
+        elif is_quantity(conds):
+            conds = (quantity_value(conds, 0),)
         elif isinstance(conds, uw.function.quantities.UWQuantity):
-            # Single UWQuantity value
-            if hasattr(conds, '_pint_qty'):
-                # Use Pint to convert to base units
-                base_qty = conds._pint_qty.to_base_units()
-                conds = (base_qty.magnitude,)
-            else:
-                # Fallback: use the value as-is
-                conds = (conds.value,)
+            conds = (conds.value,)
+        elif isinstance(conds, sympy.Basic) and not isinstance(conds, sympy.MatrixBase):
+            # a lone value given as an expression (a uw.expression, or sin(x)):
+            # one entry, as a lone number is (#1312)
+            conds = (conds,)
         elif hasattr(conds, 'magnitude') and hasattr(conds, 'units'):
-            # Single Pint Quantity (from 300 * uw.units("K"))
-            import pint
-            if isinstance(conds, pint.Quantity):
-                base_qty = conds.to_base_units()
-                conds = (base_qty.magnitude,)
-            else:
-                raise ValueError(f"Unknown quantity type: {type(conds)}")
+            raise ValueError(f"Unknown quantity type: {type(conds)}")
         elif isinstance(conds, sympy.Matrix):
             conds = conds.T
         else:
-            raise ValueError("Unsupported BC conds: \n" +
+            raise ValueError(f"Unsupported BC conds {conds!r} (a {type(conds).__name__}). Give one of:\n" +
                   "array_like,   i.e. conds = [None, 5, 1.2]\n" +
                   "UWQuantity,   i.e. conds = uw.quantity(10, 'metre')\n" +
                   "Pint Quantity, i.e. conds = 10*uw.units('metre')\n" +
@@ -4928,58 +6025,211 @@ class SolverBaseClass(uw_object):
                 if fn != sympy.oo and fn != -sympy.oo:
                     cpts_list.append(i)
 
+            # none left: refused below, as an all-free condition (#1309)
             components = np.array(cpts_list, dtype=PETSc.IntType, ndmin=1)
         else:
             raise TypeError("Unsupported BC 'components' argument")
 
-        # ======================================================================
-        # Apply non-dimensional scaling to BC values if ND is enabled
-        # IMPORTANT: Only scale numeric values (floats, UWQuantity), NOT symbolic
-        # expressions. Symbolic expressions (like Gamma_N, v_soln.sym) go through
-        # the standard unwrap() pipeline during JIT compilation.
-        # ======================================================================
-        if uw.is_nondimensional_scaling_active():
-            # Get the field variable for this f_id
-            field_var = None
+        # A natural condition is a traction (a flux) on every component: it has
+        # no free component. (None, 1.0) on a natural condition solved to NaN
+        # (SNES reason -4); (0.0, 1.0) is what it means. Every free entry of a
+        # natural condition is refused, the all-free one included.
+        def _is_free(value):
+            return value is sympy.oo or value is -sympy.oo or value == sympy.oo \
+                or value == -sympy.oo
+
+        n_given = len(conds) if hasattr(conds, "__len__") else 1
+        # an example for this field's component count: 0.0, (0.0, 1.0), ...
+        example = ("0.0" if n_given == 1 else
+                   "(" + ", ".join(["0.0"] * (n_given - 1) + ["1.0"]) + ")")
+        if c_type == 'neumann' and any(_is_free(conds[i]) for i in range(n_given)):
+            raise ValueError(
+                f"the natural condition on {label!r} has a free (None) component "
+                f"({written!r}). A natural condition sets a traction (a flux) on "
+                f"every component, so none is free: give 0.0 for no traction on "
+                f"a component, e.g. {example}; or drop the condition to leave "
+                f"{label!r} traction-free.")
+
+        # An essential condition with every component free constrains nothing.
+        # It failed later, inside the discretisation set-up, with an IndexError
+        # (#1309): it is refused here, where the call is named.
+        if components.size == 0:
+            if c_type == 'neumann':
+                raise ValueError(
+                    f"the natural condition on {label!r} sets no component "
+                    f"({written!r}, components=[]). A natural condition sets every "
+                    f"component: drop components= (deprecated), e.g. {example}; or "
+                    f"drop the condition to leave {label!r} traction-free.")
+            raise ValueError(
+                f"the essential condition on {label!r} leaves every component "
+                f"free ({written!r}), so it constrains nothing. It must fix at "
+                f"least one component: give that component a value, e.g. "
+                f"(None, 0.0) to fix only the second; or drop the condition to "
+                f"leave {label!r} free.")
+
+        # A component named by components= must have a value: one whose value
+        # is None (oo) was accepted and solved to NaN (SNES reason -4).
+        named_free = [int(c) for c in components
+                      if int(c) < n_given and _is_free(conds[int(c)])]
+        if named_free:
+            raise ValueError(
+                f"the condition on {label!r} names component(s) {named_free} in "
+                f"components=, but gives them no value ({written!r}). Give each "
+                f"named component a value, or leave it out of components= (or, "
+                f"better, drop components= and write None for the free ones).")
+
+        # The value holds one entry per field component, the free ones None:
+        # a component named by `components` must have its entry. A shorter
+        # value (the deprecated `components=` form with only the named values,
+        # e.g. add_dirichlet_bc(0.05, "Left", 1)) prescribed garbage on the
+        # wall: the generated function writes slot 0 only and PETSc reads the
+        # constrained slot, never written (#1129). Refused here, for essential
+        # and natural conditions alike, before anything is recorded.
+        n_entries = len(conds)
+        missing = sorted({int(c) for c in components if int(c) >= n_entries})
+        if missing:
+            # An example only where it follows from the call as written: one
+            # entry per named component, each put at its own component of the
+            # field. Anything else (more names than entries, a name repeated, a
+            # component the field does not have) has no single meaning, and a
+            # guessed example could free a constrained component, move a value
+            # to another, or name nothing at all and be accepted.
+            named = [int(c) for c in components]
             if f_id == 0:
                 field_var = self.Unknowns.u
-            elif f_id == 1 and hasattr(self.Unknowns, 'p'):
-                field_var = self.Unknowns.p
+            elif f_id == 1:
+                field_var = getattr(self.Unknowns, "p", None)
             else:
-                # For other field IDs, try to get from Unknowns (future-proofing)
-                pass
+                field_var = None
+            n_field = getattr(field_var, "num_components", None)
+            example = ""
+            if (n_field is not None and n_entries == len(named)
+                    and len(set(named)) == len(named)
+                    and min(named) >= 0 and max(named) < n_field):
+                full = ["None"] * (max(named) + 1)
+                for c, value in zip(named, list(conds)):
+                    full[c] = repr(value)
+                example = f" (e.g. ({', '.join(full)}))"
+            raise ValueError(
+                f"add_condition: the value has {n_entries} entr"
+                f"{'y' if n_entries == 1 else 'ies'} but names component "
+                f"{', '.join(str(c) for c in missing)}, which has none. Give one "
+                f"entry per field component, None for the free ones{example}, "
+                f"rather than a short value with components=.")
 
-            # If we have a field variable with a scaling coefficient, scale numeric BCs
-            if field_var is not None and hasattr(field_var, 'scaling_coefficient'):
-                scale = field_var.scaling_coefficient
-                if scale != 1.0 and scale != 0.0:
-                    # Scale ONLY numeric values: dimensional → ND by dividing by scale
-                    # This converts e.g. T=1000K to T*=1000/1000=1.0 (ND)
-                    # Symbolic expressions are left unchanged - they go through unwrap()
-                    def is_numeric_only(val):
-                        """Check if value is a pure number (no symbols)."""
-                        if val == sympy.oo or val == -sympy.oo:
-                            return False  # Don't scale infinity
-                        if isinstance(val, (int, float)):
-                            return True
-                        if isinstance(val, sympy.Basic):
-                            # Check if it has any free symbols (i.e., is it symbolic?)
-                            # Pure numbers like sympy.Float(1.0) have no free_symbols
-                            return len(val.free_symbols) == 0
-                        return False
+        # A value that is not a real number (nan, zoo, a complex constant) is
+        # refused in every model, with or without units (a value that frees every
+        # component is refused above). add_condition agrees the refusal on every
+        # rank (#1350).
+        kind_nr = "essential (Dirichlet)" if c_type == 'dirichlet' else "natural (Neumann)"
+        refusal = None
+        for index, val in enumerate(list(conds)):
+            if refusal is not None:
+                break
+            if isinstance(val, sympy.Basic) and val in (sympy.oo, -sympy.oo):
+                continue
+            why = _not_real(val)
+            if why is not None:
+                where = f" component {index}" if len(conds) > 1 else ""
+                refusal = f"{kind_nr} condition on '{label}'{where}: the value {val} {why}."
+        if refusal is not None:
+            raise ValueError(refusal)
 
-                    scaled_conds = []
-                    for val in conds:
-                        if val == sympy.oo or val == -sympy.oo:
-                            # Don't scale infinity (unconstrained components)
-                            scaled_conds.append(val)
-                        elif is_numeric_only(val):
-                            # Scale only pure numeric values
-                            scaled_conds.append(val / scale)
-                        else:
-                            # Symbolic expression - leave unchanged, will go through unwrap()
-                            scaled_conds.append(val)
-                    conds = scaled_conds
+        # A nonzero plain number on a field with units, in a model with
+        # reference quantities, is ambiguous (metres or model lengths?) and is
+        # refused, as a bare number for a dimensional parameter is (ruling,
+        # 2026-11-14, extended to boundary values). Zero means the same in any
+        # units, and a field without units keeps its plain numbers. The older
+        # path that divided plain numbers by the field's scaling coefficient is
+        # gone with it: on a field with units it no longer receives one, and on
+        # a field without units its coefficient is 1.
+        from underworld3.function import functions_unit_system as _fus
+        field = (self.Unknowns.u if f_id == 0
+                 else getattr(self.Unknowns, "p", None) if f_id == 1 else None)
+        field_units = getattr(field, "units", None)
+        n_field = getattr(field, "num_components", 1) or 1
+        kind = "essential (Dirichlet)" if c_type == 'dirichlet' else "natural (Neumann)"
+        if (not components_given and n_field > 1 and len(conds) < n_field
+                and not _fus._internal_resampling_depth):
+            # Fewer values than the field has components set only the first ones,
+            # silently (a lone 0.0, or (0.0,), on a velocity fixed x only). This
+            # holds in every model, with or without units.
+            raise ValueError(
+                f"{kind} condition on '{label}': {len(conds)} value(s) for the field "
+                f"'{getattr(field, 'name', field)}', which has {n_field} components. "
+                f"Give one entry per component, None for a free one, e.g. "
+                f"({', '.join(['value'] + ['None'] * (n_field - 1))}).")
+        if (not components_given and field is not None and len(conds) > n_field
+                and not _fus._internal_resampling_depth):
+            # More values than components: the extra ones were dropped, silently.
+            raise ValueError(
+                f"{kind} condition on '{label}': {len(conds)} values for the field "
+                f"'{getattr(field, 'name', field)}', which has {n_field} "
+                f"component{'s' if n_field > 1 else ''}. Give one entry per component.")
+        # A plain zero means the same in any units, except as a value of a field
+        # in an offset unit (degC, degF), where 0 is not 0 K; a zero flux is zero
+        # in any units.
+        offset_unit = False
+        if c_type == 'dirichlet' and field_units is not None:
+            try:
+                1 * uw.units(str(field_units))
+            except Exception:
+                offset_unit = True      # degC, degF
+        if (units_model and field_units is not None
+                and not _fus._internal_resampling_depth):
+            # The symbolic check below holds on any field with units, a
+            # dimensionless one included (an expression in K is refused there, as
+            # a bare quantity in K is); the plain-number refusal only on a field
+            # whose units have a dimension.
+            field_dim = uw.units(str(field_units)).dimensionality
+            field_dimensional = bool(dict(field_dim))
+            entries = list(conds)
+            for index, val in enumerate(entries):
+                if index in from_quantity or val in (sympy.oo, -sympy.oo):
+                    continue
+                where = f" component {index}" if len(entries) > 1 else ""
+                if isinstance(val, np.ndarray) and val.ndim == 0:
+                    val = val.item()        # a 0-d array is its number
+                if (isinstance(val, sympy.Basic) and not val.is_number
+                        and uw.get_units(val) is None):
+                    # a named expression holding a plain number, without units,
+                    # is that number: reduced, it meets the plain-number rule
+                    reduced = sympy.sympify(uw.unwrap(val, keep_constants=False))
+                    if reduced.is_number:
+                        val = reduced
+                if ((isinstance(val, sympy.Basic) and val.is_number and not val.is_extended_real)
+                        or (isinstance(val, (float, np.floating)) and val != val)):
+                    # a complex value, zoo, or nan (sympy's or a float's)
+                    raise ValueError(f"{kind} condition on '{label}'{where}: the value "
+                                     f"{val} is not a real number.")
+                # A symbolic value (a field, a coordinate, an expression) is checked
+                # for dimension when it has one, in a lone value and in a tuple alike:
+                # an essential value of another dimension than the field's is refused
+                # (1 - y on a K field). One with no units, or dimensionless, is taken.
+                if (c_type == 'dirichlet' and isinstance(val, sympy.Basic)
+                        and not val.is_number):
+                    given = uw.get_units(val)
+                    if given is not None and bool(dict(uw.units(str(given)).dimensionality)) \
+                            and uw.units(str(given)).dimensionality != field_dim:
+                        raise ValueError(
+                            f"{kind} condition on '{label}'{where}: the value {val} is in "
+                            f"{given}, and the field '{getattr(field, 'name', field)}' is in "
+                            f"{field_units}. Give the value in the field's units.")
+                    continue
+                # any constant: a number, or pi, sqrt(2), 2*E (is_number, not is_Number)
+                plain = isinstance(val, (int, float, np.integer, np.floating)) or (
+                    isinstance(val, sympy.Basic) and val.is_number)
+                if plain and field_dimensional and (float(val) != 0.0 or offset_unit):
+                    shown = (f"uw.quantity({float(val):g}, \"{field_units}\")"
+                             if c_type == 'dirichlet'
+                             else f"uw.quantity({float(val):g}, <the flux's units>)")
+                    raise ValueError(
+                        f"{kind} condition on '{label}'{where}: the plain number "
+                        f"{float(val):g} on the field '{getattr(field, 'name', field)}', "
+                        f"which is in {field_units}, in a model with reference quantities, "
+                        f"is ambiguous: {float(val):g} of what? Give it units, e.g. "
+                        f"{shown}. Zero needs none, except as a value of a field in an "
+                        "offset unit such as degC, where 0 is not 0 K.")
 
         sympy_fn = sympy.Matrix(conds).as_immutable()
 
@@ -4993,11 +6243,79 @@ class SolverBaseClass(uw_object):
                 self.mesh._resolve_boundary_normals(sympy_fn, label)
             ).as_immutable()
             BC = namedtuple('NaturalBC', ['f_id', 'components', 'fn_f', 'fn_F', 'fn_p', 'boundary', 'boundary_label_val', 'type', 'PETScID', 'fns'])
-            self.natural_bcs.append(BC(f_id, components, sympy_fn, None, None, label, -1, "natural", -1, {}))
+            return self.natural_bcs, BC(f_id, components, sympy_fn, None, None, label, -1, "natural", -1, {})
         elif c_type == 'dirichlet':
             BC = namedtuple('EssentialBC', ['f_id', 'components', 'fn', 'boundary', 'boundary_label_val', 'type', 'PETScID'])
-            self.essential_bcs.append(BC(f_id, components,sympy_fn, label, -1,  'essential', -1))
+            return self.essential_bcs, BC(f_id, components,sympy_fn, label, -1,  'essential', -1)
 
+
+    def _wall_datum_in_model_units(self, value):
+        """A scalar wall datum given as a quantity, as the number the solver
+        uses: non-dimensionalised in a model with reference quantities, its SI
+        magnitude without them. The rotated free-slip datum is stored and
+        sympified as it is, so a quantity there raised a bare SympifyError,
+        although the plain-number refusal hints uw.quantity(v, "<units>").
+        Anything else is returned unchanged."""
+        if not (isinstance(value, uw.function.quantities.UWQuantity)
+                and getattr(value, "_pint_qty", None) is not None):
+            return value
+        if not uw.get_default_model().has_units() or not uw.is_nondimensional_scaling_active():
+            return float(value._pint_qty.to_base_units().magnitude)
+        nd = uw.non_dimensionalise(value)
+        return float(nd.magnitude if hasattr(nd, "magnitude") else nd)
+
+    def _check_a_scalar_wall_datum(self, value, label, method):
+        """The plain-number rule, and a dimension check, for the scalar wall
+        datum of a rotated free-slip wall (u.n) or a Nitsche condition (u.d):
+        in a model with reference quantities, on a velocity with units, a
+        plain nonzero number is ambiguous and is refused (zero is taken), and a
+        value with units of another dimension than the field's is refused (a
+        length on a velocity). A value of the field's dimension, or a symbolic
+        one without units, is taken as before. Library-internal work is not
+        checked. In every model, a value that is not a real number (nan, zoo, a
+        complex) is refused, on every rank alike (#1350)."""
+        from underworld3.function import functions_unit_system as _fus
+        if value is None or _fus._internal_resampling_depth:
+            return
+        number = value
+        if isinstance(number, uw.function.quantities.UWQuantity):
+            number = getattr(number, "value", number)
+        why = _not_real(number)
+        _refuse_on_every_rank(
+            None if why is None else f"{method} on '{label}': the value {value} {why}.")
+        if not uw.get_default_model().has_units():
+            return
+        field = getattr(getattr(self, "Unknowns", None), "u", None)
+        field_units = getattr(field, "units", None)
+        if field_units is None:
+            return
+        field_dim = uw.units(str(field_units)).dimensionality
+        if not bool(dict(field_dim)):
+            return
+        val = value
+        if isinstance(val, np.ndarray) and val.ndim == 0:
+            val = val.item()
+        given = uw.get_units(val)
+        if given is not None and bool(dict(uw.units(str(given)).dimensionality)):
+            if uw.units(str(given)).dimensionality != field_dim:
+                raise ValueError(
+                    f"{method} on '{label}': the value {val} is in {given}, and the "
+                    f"field '{getattr(field, 'name', field)}' is in {field_units}. "
+                    f"Give the value in the field's units.")
+            return
+        if isinstance(val, sympy.Basic) and not val.is_number:
+            val = sympy.sympify(uw.unwrap(val, keep_constants=False))
+            if not val.is_number:
+                return                  # symbolic, without units: taken
+        plain = isinstance(val, (int, float, np.integer, np.floating)) or (
+            isinstance(val, sympy.Basic) and val.is_number)
+        if plain and float(val) != 0.0:
+            raise ValueError(
+                f"{method} on '{label}': the plain number {float(val):g} on the "
+                f"field '{getattr(field, 'name', field)}', which is in {field_units}, "
+                f"in a model with reference quantities, is ambiguous: {float(val):g} "
+                f"of what? Give it units, e.g. uw.quantity({float(val):g}, "
+                f"\"{field_units}\"). Zero needs none.")
 
     def _value_first_bc_args(self, method, conds, boundary, alias=None,
                              alias_name="g"):
@@ -5065,6 +6383,11 @@ class SolverBaseClass(uw_object):
         conds : array-like, float, or sympy.Matrix
             Boundary condition values. Use ``None`` or ``sympy.oo`` for
             unconstrained components.
+            In a model with reference quantities, a value on a field with
+            units is given with units (``uw.quantity(5, "mm/yr")``) and must
+            have the field's dimension; a plain number other than zero is
+            refused as ambiguous. On a field without units the values are
+            plain model numbers and are not checked.
         boundary : str
             Name of the boundary label (e.g., ``"Top"``, ``"Bottom"``).
             **Case-sensitive**: must match mesh boundary names exactly.
@@ -5108,12 +6431,14 @@ class SolverBaseClass(uw_object):
         ----------
         conds : array-like, float, or sympy.Matrix
             Boundary condition values representing flux (scalar problems)
-            or traction (vector problems).
+            or traction (vector problems): one value per component, every
+            component set. A natural condition has no free component: give
+            ``0.0`` for no traction on a component; ``None`` is refused.
         boundary : str
             Name of the boundary label (e.g., ``"Top"``, ``"Bottom"``).
             **Case-sensitive**: must match mesh boundary names exactly.
         components : array-like or None, optional
-            Deprecated. Use ``None`` in ``conds`` for unconstrained components.
+            Deprecated. A natural condition sets every component; leave it out.
 
         Examples
         --------
@@ -5167,6 +6492,11 @@ class SolverBaseClass(uw_object):
         conds : array-like, float, or sympy.Matrix
             Boundary condition values. Use ``None`` or ``sympy.oo`` for
             unconstrained components (partial Dirichlet conditions).
+            In a model with reference quantities, a value on a field with
+            units is given with units (``uw.quantity(5, "mm/yr")``) and must
+            have the field's dimension; a plain number other than zero is
+            refused as ambiguous. On a field without units the values are
+            plain model numbers and are not checked.
         boundary : str
             Name of the boundary label (e.g., ``"Top"``, ``"Bottom"``).
             **Case-sensitive**: must match mesh boundary names exactly.
@@ -5873,6 +7203,12 @@ class SolverBaseClass(uw_object):
         cdef DM _time_dm
         if not (self._rotated_freeslip_bcs or self._fault_contact_faults):
             return False
+        # every solver's rotated path passes here (a vector projection with a
+        # law included); the check reads registrations only, the same on every
+        # rank (#940)
+        from underworld3.utilities.fault_contact import (
+            refuse_essential_conditions_on_law_faults)
+        refuse_essential_conditions_on_law_faults(self)
         # Rotated strong free-slip: delegate to the rotated_bc module (per-node DOF
         # rotation + strong v_n=0 + reaction=sigma_nn). Handles the whole assemble/
         # solve/rotate-back/gauge-removal; stashes info for boundary_normal_traction.
@@ -5892,6 +7228,8 @@ class SolverBaseClass(uw_object):
         # guard() refuses rotated free-slip, but the BC can be added AFTER arming.
         # Re-check here: this path never reaches the instrumentation, so an armed
         # guard would be silently inert -- the exact state guard() exists to refuse.
+        # TODO(BUG): unfinished work. The rotated Krylov loop can carry the same
+        # instrumentation (the guard is KSP monitors and convergence tests).
         if (getattr(self, "_instrumentation", None) is not None
                 and self._instrumentation.armed):
             raise NotImplementedError(
@@ -5923,6 +7261,7 @@ class SolverBaseClass(uw_object):
         # The warm-start flag must follow the rotated solve's own verdict — the SNES
         # was never run, so the generic reader would latch a stale reason.
         self._record_convergence_status(converged=_rotated_report.converged)
+        self._warn_on_capped_rotated_sub_solves(self._rotated_freeslip_info)
         # raised after the result and the convergence status are recorded, so a
         # caller that catches it reads a failed solve (#907)
         if self._rotated_freeslip_info.get("linear_failure"):
@@ -5951,6 +7290,9 @@ class SolverBaseClass(uw_object):
             mechanism is already in place and which one was refused.
         """
 
+        # TODO(BUG): unfinished work. The rotated split can take the multipliers into
+        # its split 1 the way it takes coupled fields into split 0
+        # (rotated_bc._velocity_split_is), with Q the identity on their rows.
         mechanisms = self._constraint_mechanisms()
         rotated = mechanisms["rotated_freeslip"] + mechanisms["fault_contact"]
         multipliers = mechanisms["multipliers"]
@@ -6068,17 +7410,34 @@ class SolverBaseClass(uw_object):
             raise TypeError(
                 f"add_rotated_freeslip_bc() requires a boundary label string; "
                 f"got {type(boundary).__name__}")
+        # A wall the mesh holds no label for has no nodes to constrain: a solid
+        # disc names "Lower" and has no inner wall (#1163). Whether the label
+        # exists is a property of the distributed DM, so every rank refuses.
+        if not self.mesh.dm.hasLabel(boundary):
+            held = [b.name for b in self.mesh.boundaries
+                    if self.mesh.dm.hasLabel(b.name)]
+            raise ValueError(
+                f"add_rotated_freeslip_bc(): the mesh holds no boundary labelled "
+                f"{boundary!r}; the boundaries it holds are {held}")
         if conds is not None:
+            if isinstance(conds, np.ndarray) and conds.ndim == 0:
+                conds = conds.item()        # a 0-d array is its number
             if isinstance(conds, (sympy.MatrixBase, list, tuple, np.ndarray)):
                 raise TypeError(
                     "add_rotated_freeslip_bc(conds=...) takes the SCALAR "
                     "wall-normal datum u.n; got a vector/matrix value")
+            # a raw pint quantity is taken as a uw.quantity is (#1306)
+            conds = uw.function.quantities.from_raw_pint(conds)
+            self._check_a_scalar_wall_datum(conds, boundary, "add_rotated_freeslip_bc")
+            conds = self._wall_datum_in_model_units(conds)
             # Value comparison, not sympy's structural ==: Float(0.0) != Integer(0)
             # structurally, but both are zero data (the free-slip member of the
             # family). is_zero is True only when sympy can PROVE zero, so a
             # symbolic datum (field read, expression) is correctly kept.
             if sympy.sympify(conds).is_zero is not True:
                 self._rotated_freeslip_datum[boundary] = conds
+        from underworld3.utilities.rotated_bc import _refuse_a_field_normal
+        _refuse_a_field_normal(normal, boundary)
         self._rotated_freeslip_bcs.append((boundary, normal))
         self.is_setup = False
         return
@@ -6605,6 +7964,8 @@ class SNES_Scalar(SolverBaseClass):
         ## the values of the natural bcs can be updated
 
         self.dm.createDS()
+        # boundary terms on 3-D faces that are not at orientation 0 in their cell (#1188)
+        CHKERRQ(UW_DMPairFaceQuadratureByOrientation((<DM>self.dm).dm))
 
         # set functions
         cdef PetscInt ind=1
@@ -6613,45 +7974,12 @@ class SNES_Scalar(SolverBaseClass):
         cdef DS ds =  self.dm.getDS()
         cdef PtrContainer ext = self.compiled_extensions
 
-        # TODO(BUG): natural BC on an INTERNAL surface is partition-dependent.
-        # An interior facet has two support cells; the FE-assembly DM is kept
-        # non-overlapped on purpose (overlap double-counts volume assembly via
-        # LocalToGlobal+ADD — see discretisation_mesh.py ~L760). At a partition
-        # seam ~few interior facets have only ONE local support cell, and PETSc's
-        # DMPlexComputeBdResidual_Single_Internal attributes the whole per-facet
-        # elemVec to support[0]'s cell closure (plexfem.c ~L4928) with the facet
-        # normal oriented outward from support[0] (dmfieldds.c ~L790). When the
-        # local-only support cell is the OPPOSITE side from the serial support[0],
-        # the integral is the same value but is scattered through a different
-        # cell closure; closure DOFs that are non-owned on this rank are added
-        # locally then dropped at global assembly → the assembled load UNDER-counts
-        # by ~0.027% (the force *function* integral / RMS is identical to machine
-        # precision). In an ill-conditioned solve (augmented Stokes_Constrained)
-        # this amplifies to ~0.1% velocity.
-        #
-        # Three cheap workarounds were TESTED and do NOT work:
-        #   * editing the boundary LABEL (owner-only / ghost-strip): no-op — the
-        #     ghost facet copies already contribute nothing (PETSc integrates each
-        #     facet once), so stripping them is bit-identical;
-        #   * a 1-cell partition OVERLAP on the assembly DM: no-op — verified the
-        #     overlap propagates (+ghost cells) yet F0 is bit-identical, so overlap
-        #     does NOT recover the dropped DOFs (and it double-counts volume anyway);
-        #   * assembling the surface load on a codim-1 SUBMESH (extract_surface):
-        #     blocked — UW3 FE on an embedded surface fails at setup because the
-        #     gradient/flux term has cdim components but is reshaped to dim
-        #     (the manifold vector-FE gap).
-        # A deterministic support[0] cannot be imposed from UW3 (support order
-        # follows the DMPlex point partition). Genuine fixes, all substantial:
-        #   (a) MANUALLY assemble the boundary load (per-facet ∫ f·φ keyed by GLOBAL
-        #       velocity DOF, each facet once) into a partition-independent vector
-        #       and inject it via a guarded SNES function wrap — reimplements the bd
-        #       residual but sidesteps PETSc's support[0] scatter;
-        #   (b) fix UW3 manifold vector-FE, then assemble the load on the surface
-        #       submesh and map to the parent by coincident-node coordinate;
-        #   (c) a PETSc patch making the interior-facet bd residual scatter to the
-        #       OWNED support cell.
-        # See planning file (underworld.md, Bugs) and
-        # project_stokes_constrained_parallel_session.
+        # An interior face's boundary terms are assembled in the frame of its first
+        # support cell, which in parallel is whichever cell the partition leaves
+        # first. With boundary quadrature paired by face orientation
+        # (uw_face_orientation.h, #1188) a term written in the coordinates or the
+        # fields is the same from either cell; PETSc's own face normal is not, and
+        # mesh.Gamma replaces it on an internal surface (#327).
         for index,bc in enumerate(self.natural_bcs):
 
             components = bc.components
@@ -6674,7 +8002,7 @@ class SNES_Scalar(SolverBaseClass):
             bc_type = 6
             num_constrained_components = bc.components.shape[0]
             comps_view = bc.components
-            bc = PetscDSAddBoundary_UW(cdm.dm,
+            bc = _add_boundary(cdm,
                                 bc_type,
                                 str(boundary+f"{bc.components}").encode('utf8'),
                                 "UW_Boundaries".encode('utf8'),   # consolidated boundary label
@@ -6684,8 +8012,7 @@ class SNES_Scalar(SolverBaseClass):
                                 <void (*)() noexcept>NULL,
                                 NULL,
                                 1,
-                                <const PetscInt *> &ind,
-                                NULL, )
+                                <const PetscInt *> &ind)
 
             self.natural_bcs[index] = self.natural_bcs[index]._replace(PETScID=bc, boundary_label_val=ind)
 
@@ -6711,7 +8038,7 @@ class SNES_Scalar(SolverBaseClass):
             fn_index = self.ext_dict.ebc[sympy.Matrix([[bc.fn]]).as_immutable()]
             num_constrained_components = bc.components.shape[0]
             comps_view = bc.components
-            bc = PetscDSAddBoundary_UW(cdm.dm,
+            bc = _add_boundary(cdm,
                                 bc_type,
                                 str(boundary+f"{bc.components}").encode('utf8'),
                                 str(boundary).encode('utf8'),
@@ -6721,8 +8048,7 @@ class SNES_Scalar(SolverBaseClass):
                                 <void (*)() noexcept>ext.fns_bcs[fn_index],
                                 NULL,
                                 1,
-                                <const PetscInt *> &ind,
-                                NULL, )
+                                <const PetscInt *> &ind)
 
             self.essential_bcs[index] = self.essential_bcs[index]._replace(PETScID=bc, boundary_label_val=value)
 
@@ -6847,9 +8173,14 @@ class SNES_Scalar(SolverBaseClass):
                 
                 bd_F0  = sympy.Array(bc.fn_f)
                 bc.fns["u_f0"] = sympy.ImmutableDenseMatrix(bd_F0)
-                
-                G0 = derive_by_array_wrt_field(bd_F0, U)
-                G1 = derive_by_array_wrt_field(bd_F0, L)
+
+                # The tangent is taken of the unwrapped term, as for the volume flux: a
+                # named expression in fn_f (the viscosity in a Nitsche penalty) was a
+                # constant to the derivative, and the tangent missed its dependence on
+                # the unknowns (#1162). The residual stays exact.
+                bd_F0_jac = self._jacobian_source(bd_F0)
+                G0 = derive_by_array_wrt_field(bd_F0_jac, U)
+                G1 = derive_by_array_wrt_field(bd_F0_jac, L)
 
                 bc.fns["uu_G0"] = sympy.ImmutableMatrix(G0.reshape(1, 1)) 
                 bc.fns["uu_G1"] = sympy.ImmutableMatrix(G1.reshape(dim, 1))
@@ -6950,27 +8281,24 @@ class SNES_Scalar(SolverBaseClass):
 
             if bc.fn_f is not None:
 
-                UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                CHKERRQ(UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                 0, 0,
                                 ext.fns_bd_residual[i_bd_res[bc.fns["u_f0"]]],
                                 NULL,
-                                )
+                                ))
 
-                UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                 0, 0, 0,
                                 ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
                                 ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
                                 NULL,
                                 NULL,
-                                )
+                                ))
 
-                UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
-                                0, 0, 0,
-                                ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
-                                ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
-                                NULL,
-                                NULL,
-                                )
+                # no UW_PetscDSSetBdJacobianPreconditioner: the Jacobian and the
+                # preconditioner are one matrix here, and a boundary preconditioner
+                # registered beside the Jacobian is assembled into it too, so the term
+                # entered twice (#1065)
 
         # Set constants on DS before copying to coarse levels
         self._set_constants_on_ds(ds)
@@ -6999,7 +8327,7 @@ class SNES_Scalar(SolverBaseClass):
             self.snes.setFromOptions()
 
 
-            UW_DMPlexSetSNESLocalFEM(cdm.dm, PETSC_FALSE, NULL)
+            CHKERRQ( UW_DMPlexSetSNESLocalFEM(cdm.dm, PETSC_FALSE, NULL) )
 
         self.is_setup = True
         self._form_facts = None     # forms (re)built: cached symbolic facts are stale
@@ -7043,10 +8371,15 @@ class SNES_Scalar(SolverBaseClass):
         debug_name : str, optional
             Name prefix for debug output files.
         time : float or Quantity, optional
-            Physical time for this solve. Passed as ``petsc_t`` to all
-            pointwise functions. Expressions using ``mesh.t`` evaluate at
-            this time. Non-dimensionalised when scaling is active.
+            Physical time for this solve, set as PETSc's time (``petsc_t``) on
+            the solver's DM. Non-dimensionalised when scaling is active.
             Default: None (petsc_t unchanged).
+
+            Expressions written with ``mesh.t`` do not follow this value.
+            ``mesh.t`` carries the model clock
+            (``uw.get_default_model().tracker.time``), in source terms and
+            in essential (Dirichlet) conditions alike: with ``time=2`` and
+            the clock at 0 they evaluate at 0 (#410). Set the clock.
         divergence_retries : int, default=0
             If SNES reports DIVERGED after the solve, re-call it with warm
             start up to this many times. A single retry rescues most VEP
@@ -7079,6 +8412,12 @@ class SNES_Scalar(SolverBaseClass):
         -----
         This is a **collective operation** - all MPI ranks must call it.
         The solver automatically handles mesh variable synchronization.
+
+        Every solve reads ``petsc_options`` (and ``tolerance``, which writes
+        into them) afresh, so a value set between solves applies to the next
+        one. A setting made on ``self.snes`` directly through petsc4py, for a
+        key the options also hold, is overwritten at the next solve: set it
+        through ``petsc_options`` (#1078).
 
         See Also
         --------
@@ -7137,6 +8476,9 @@ class SNES_Scalar(SolverBaseClass):
 
         # Update constants (e.g. changed material params) before solve
         self._update_constants(record=True)
+        # read the options now, not only at the first build: a tolerance or an option
+        # set after a solve applies to the next one, as on Stokes (#1078)
+        self.snes.setFromOptions()
 
         # Pure-Neumann scalar problems: attach a constant nullspace
         # to the (now set-up) Jacobian. No-op unless
@@ -7151,6 +8493,9 @@ class SNES_Scalar(SolverBaseClass):
         auto_inject_custom_mg(self, field_id=None)
 
         # solve
+        # one matrix for the Jacobian and the preconditioner, or the natural BCs
+        # reach only one of them (#1070)
+        self._refuse_a_separate_preconditioner_matrix()
         self._snes_solve_with_retries(gvec, divergence_retries, verbose)
 
         lvec = self.dm.getLocalVec()
@@ -7176,6 +8521,11 @@ class SNES_Scalar(SolverBaseClass):
         self._warn_on_divergence()
 
         self._record_convergence_status()
+
+        # last: under -W error they raise on rank 0 only, after every rank has
+        # recorded the solve
+        self._warn_on_diverged_solve()
+        self._warn_on_capped_sub_solves()
 
         return
 
@@ -7456,6 +8806,7 @@ class SNES_Vector(SolverBaseClass):
         conds, boundary = self._value_first_bc_args(
             "add_nitsche_bc", conds, boundary, alias=g)
         g = conds
+        self._check_a_scalar_wall_datum(g, boundary, "add_nitsche_bc")
 
         if mask is not None:
             raise NotImplementedError(
@@ -7516,41 +8867,49 @@ class SNES_Vector(SolverBaseClass):
                 "Nitsche mesh size parameter (global)",
             ).sym
 
-        # Penalty scale from the constitutive model: use K (the stiffness /
-        # preconditioner scale) rather than .viscosity — for the transverse-
-        # isotropic models .viscosity now reports the yield-limited WEAK-PLANE
-        # eta_1 (issue #463), which would under-scale the penalty; K is the
-        # bulk eta_0 there and identical to .viscosity for isotropic models.
-        mu = self.constitutive_model.K
+        def _nitsche_terms():
+            # Penalty scale from the constitutive model: use K (the stiffness /
+            # preconditioner scale) rather than .viscosity — for the transverse-
+            # isotropic models .viscosity reports the yield-limited WEAK-PLANE
+            # eta_1 (issue #463), which would under-scale the penalty; K is the
+            # bulk eta_0 there and identical to .viscosity for isotropic models.
+            # Both are read when the terms are built, which the solver repeats
+            # when it builds its pointwise functions (_refresh_nitsche_terms):
+            # the boundary then reads the model the volume reads, e.g. a
+            # viscoelastic one made elastic by the step a solve sets (#1391).
+            mu = self.constitutive_model.K
+            flux = self._constitutive_model.flux
 
-        # Constitutive flux
-        flux = self._constitutive_model.flux
+            # Traction projected onto constraint direction: (σ·n)·d
+            t_d = sum(
+                flux[i, j] * n[j] * d[i]
+                for i in range(cdim) for j in range(cdim)
+            )
 
-        # Traction projected onto constraint direction: (σ·n)·d
-        t_d = sum(
-            flux[i, j] * n[j] * d[i]
-            for i in range(cdim) for j in range(cdim)
-        )
-
-        # f0_bd: velocity boundary residual (value term)
-        f0_components = []
-        for c in range(cdim):
-            f0_c = (gamma * mu / h_sym) * constraint * d[c]    # penalty
-            f0_c -= t_d * d[c]                                   # consistency
-            f0_components.append(f0_c)
-
-        fn_f = sympy.Matrix(f0_components).as_immutable()
-
-        # f1_bd: symmetry term
-        fn_F = None
-        if theta != 0:
-            f1_components = sympy.zeros(cdim, cdim)
+            # f0_bd: velocity boundary residual (value term)
+            f0_components = []
             for c in range(cdim):
-                for dd in range(cdim):
-                    f1_components[c, dd] = -theta * mu * (
-                        n[dd] * constraint * d[c] + d[c] * constraint * n[dd]
-                    )
-            fn_F = sympy.Matrix(f1_components).as_immutable()
+                f0_c = (gamma * mu / h_sym) * constraint * d[c]    # penalty
+                f0_c -= t_d * d[c]                                   # consistency
+                f0_components.append(f0_c)
+
+            fn_f = sympy.Matrix(f0_components).as_immutable()
+
+            # f1_bd: symmetry term
+            fn_F = None
+            if theta != 0:
+                f1_components = sympy.zeros(cdim, cdim)
+                for c in range(cdim):
+                    for dd in range(cdim):
+                        f1_components[c, dd] = -theta * mu * (
+                            n[dd] * constraint * d[c] + d[c] * constraint * n[dd]
+                        )
+                fn_F = sympy.Matrix(f1_components).as_immutable()
+
+            # No pressure field in vector solver
+            return fn_f, fn_F, None
+
+        fn_f, fn_F, _ = _nitsche_terms()
 
         # No pressure field in vector solver
         BC = namedtuple('NaturalBC', [
@@ -7563,7 +8922,7 @@ class SNES_Vector(SolverBaseClass):
 
         self.natural_bcs.append(BC(
             0, components, fn_f, fn_F, None,
-            boundary, -1, "nitsche", -1, {},
+            boundary, -1, "nitsche", -1, {"nitsche_terms": _nitsche_terms},
         ))
 
 
@@ -7622,6 +8981,8 @@ class SNES_Vector(SolverBaseClass):
         self.petsc_fe_u.setName("_vector_unknown_")
 
         self.dm.createDS()
+        # boundary terms on 3-D faces that are not at orientation 0 in their cell (#1188)
+        CHKERRQ(UW_DMPairFaceQuadratureByOrientation((<DM>self.dm).dm))
 
 
         ## This part is done once on the solver dm ... not required every time we update the functions ...
@@ -7653,7 +9014,7 @@ class SNES_Vector(SolverBaseClass):
             bc_type = 6
             num_constrained_components = bc.components.shape[0]
             comps_view = bc.components
-            bc = PetscDSAddBoundary_UW(cdm.dm,
+            bc = _add_boundary(cdm,
                                 bc_type,
                                 str(boundary+f"{bc.components}").encode('utf8'),
                                 "UW_Boundaries".encode('utf8'),   # was: str(boundary)
@@ -7663,8 +9024,7 @@ class SNES_Vector(SolverBaseClass):
                                 <void (*)() noexcept>NULL,
                                 NULL,
                                 1,
-                                <const PetscInt *> &ind,
-                                NULL, )
+                                <const PetscInt *> &ind)
 
             self.natural_bcs[index] = self.natural_bcs[index]._replace(PETScID=bc, boundary_label_val=ind)
 
@@ -7688,7 +9048,7 @@ class SNES_Vector(SolverBaseClass):
             fn_index = self.ext_dict.ebc[sympy.Matrix([[bc.fn]]).as_immutable()]
             num_constrained_components = bc.components.shape[0]
             comps_view = bc.components
-            bc = PetscDSAddBoundary_UW(cdm.dm,
+            bc = _add_boundary(cdm,
                                 bc_type,
                                 str(boundary+f"{bc.components}").encode('utf8'),
                                 "UW_Boundaries".encode('utf8'),   # was: str(boundary)
@@ -7698,8 +9058,7 @@ class SNES_Vector(SolverBaseClass):
                                 <void (*)() noexcept>ext.fns_bcs[fn_index],
                                 NULL,
                                 1,
-                                <const PetscInt *> &ind,
-                                NULL, )
+                                <const PetscInt *> &ind)
 
             self.essential_bcs[index] = self.essential_bcs[index]._replace(PETScID=bc, boundary_label_val=value)
 
@@ -7752,6 +9111,9 @@ class SNES_Vector(SolverBaseClass):
         cdim = self.mesh.cdim
 
         sympy.core.cache.clear_cache()
+
+        # Nitsche terms read the model as it is now (#1391).
+        self._refresh_nitsche_terms()
 
         ## The jacobians are determined from the above (assuming we
         ## do not concern ourselves with the zeros)
@@ -7879,11 +9241,16 @@ class SNES_Vector(SolverBaseClass):
                 # BC G1[fc*Nc + gc, df]       = ∂bd_f0[fc]/∂L[gc, df]
                 bd_G0 = sympy.zeros(Nc, Nc)
                 bd_G1 = sympy.zeros(Nc * Nc, cdim)
+                # The tangent is taken of the unwrapped term, as for the volume flux: a
+                # named expression in fn_f (the viscosity in a Nitsche penalty) was a
+                # constant to the derivative, and the tangent missed its dependence on
+                # the unknowns (#1162). The residual stays exact.
+                bd_f0_jac = list(self._jacobian_source(sympy.Array(bd_f0_list)))
                 for fc in range(Nc):
                     for gc in range(Nc):
-                        bd_G0[fc, gc] = diff_wrt_field(bd_f0_list[fc], U_list[gc])
+                        bd_G0[fc, gc] = diff_wrt_field(bd_f0_jac[fc], U_list[gc])
                         for df in range(cdim):
-                            bd_G1[fc * Nc + gc, df] = diff_wrt_field(bd_f0_list[fc], L[gc, df])
+                            bd_G1[fc * Nc + gc, df] = diff_wrt_field(bd_f0_jac[fc], L[gc, df])
 
                 bc.fns["uu_G0"] = sympy.ImmutableMatrix(bd_G0)
                 bc.fns["uu_G1"] = sympy.ImmutableMatrix(bd_G1)
@@ -8017,49 +9384,38 @@ class SNES_Vector(SolverBaseClass):
                 _has_f1 = "u_F1" in bc.fns
 
                 if _has_f1:
-                    UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0,
                                     ext.fns_bd_residual[i_bd_res[bc.fns["u_f0"]]],
                                     ext.fns_bd_residual[i_bd_res[bc.fns["u_F1"]]],
-                                    )
+                                    ))
                 else:
-                    UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0,
                                     ext.fns_bd_residual[i_bd_res[bc.fns["u_f0"]]],
                                     NULL,
-                                    )
+                                    ))
 
                 if _has_f1:
-                    UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G2"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G3"]]],
-                                    )
+                                    ))
                 else:
-                    UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
                                     NULL, NULL,
-                                    )
+                                    ))
 
-                if _has_f1:
-                    UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
-                                    0, 0, 0,
-                                    ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
-                                    ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
-                                    ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G2"]]],
-                                    ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G3"]]],
-                                    )
-                else:
-                    UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
-                                    0, 0, 0,
-                                    ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
-                                    ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
-                                    NULL, NULL,
-                                    )
+                # no UW_PetscDSSetBdJacobianPreconditioner: the Jacobian and the
+                # preconditioner are one matrix here, and a boundary preconditioner
+                # registered beside the Jacobian is assembled into it too, so the term
+                # entered twice (#1065)
 
 
         if verbose:
@@ -8094,7 +9450,7 @@ class SNES_Vector(SolverBaseClass):
             self.snes.setOptionsPrefix(self.petsc_options_prefix)
             self.snes.setFromOptions()
 
-            UW_DMPlexSetSNESLocalFEM(cdm.dm, PETSC_FALSE, NULL)
+            CHKERRQ( UW_DMPlexSetSNESLocalFEM(cdm.dm, PETSC_FALSE, NULL) )
 
 
         self.is_setup = True
@@ -8155,6 +9511,14 @@ class SNES_Vector(SolverBaseClass):
         -----
         This is a **collective operation** - all MPI ranks must call it.
 
+        On the standard path every solve reads ``petsc_options`` (and
+        ``tolerance``, which writes into them) afresh, so a value set between
+        solves applies to the next one; the rotated free-slip and fault-contact
+        loop returns before that and reads ``tolerance`` and ``snes_max_it``
+        itself. A setting made on ``self.snes`` directly through petsc4py, for a
+        key the options also hold, is overwritten at the next solve: set it
+        through ``petsc_options`` (#1078).
+
         See Also
         --------
         u : The solution vector field variable.
@@ -8174,15 +9538,22 @@ class SNES_Vector(SolverBaseClass):
         zero_init_guess = self._resolve_zero_init_guess(zero_init_guess)
 
         # Layer 1: the Picard warm-up for this solve, decided before _build (a warm-up
-        # under the consistent tangent needs the blended Jacobian compiled in).
-        self._plan_picard_warmup(picard, zero_init_guess,
-                                 own_loop=bool(getattr(self, "_rotated_freeslip_bcs", None)))
+        # under the consistent tangent needs the blended Jacobian compiled in). The
+        # rotated loop stages an explicit picard itself, as for Stokes (#876).
+        self._plan_picard_warmup(
+            picard, zero_init_guess,
+            own_loop=bool(getattr(self, "_rotated_freeslip_bcs", None)
+                          or getattr(self, "_fault_contact_faults", None)),
+            staged_loop=bool(getattr(self, "_rotated_freeslip_bcs", None)
+                             or getattr(self, "_fault_contact_faults", None)))
+        picard = max(int(picard or 0), 0)    # picard < 0 = "no warm-up" from here on
         self._build(verbose, debug, debug_name)
         if self._picard_blend and self.consistent_jacobian is True:
             self._set_newton_alpha(1.0)            # Newton unless the warm-up says otherwise
-        if self._solve_rotated_if_registered(zero_init_guess, verbose, 0, None):
+        # the rotated path (a sheet on a manifold) stages the Picard warm-up as
+        # Stokes' does (#876)
+        if self._solve_rotated_if_registered(zero_init_guess, verbose, picard, None):
             return
-
 
         gvec = self.dm.getGlobalVec()
 
@@ -8206,6 +9577,9 @@ class SNES_Vector(SolverBaseClass):
 
         # Update constants (e.g. changed material params) before solve
         self._update_constants(record=True)
+        # read the options now, not only at the first build: a tolerance or an option
+        # set after a solve applies to the next one, as on Stokes (#1078)
+        self.snes.setFromOptions()
 
         # Custom geometric-MG prolongation on the (top-level vector) PC, if
         # registered via set_custom_fmg or owned by an adapt() mesh. Mirrors the
@@ -8214,6 +9588,9 @@ class SNES_Vector(SolverBaseClass):
         auto_inject_custom_mg(self, field_id=None)
 
         # solve
+        # one matrix for the Jacobian and the preconditioner, or the natural BCs
+        # reach only one of them (#1070)
+        self._refuse_a_separate_preconditioner_matrix()
         self._snes_solve_with_retries(gvec, divergence_retries, verbose)
 
         lvec = self.dm.getLocalVec()
@@ -8247,6 +9624,11 @@ class SNES_Vector(SolverBaseClass):
         self._warn_on_divergence()
 
         self._record_convergence_status()
+
+        # last: under -W error they raise on rank 0 only, after every rank has
+        # recorded the solve
+        self._warn_on_diverged_solve()
+        self._warn_on_capped_sub_solves()
 
         return
 
@@ -8427,6 +9809,8 @@ class SNES_MultiComponent(SolverBaseClass):
         self.petsc_fe_u.setName("_multicomponent_unknown_")
 
         self.dm.createDS()
+        # boundary terms on 3-D faces that are not at orientation 0 in their cell (#1188)
+        CHKERRQ(UW_DMPairFaceQuadratureByOrientation((<DM>self.dm).dm))
 
         cdef PetscInt ind=1
         cdef PetscInt [::1] comps_view
@@ -8450,7 +9834,7 @@ class SNES_MultiComponent(SolverBaseClass):
             bc_type = 6
             num_constrained_components = bc.components.shape[0]
             comps_view = bc.components
-            bc = PetscDSAddBoundary_UW(cdm.dm,
+            bc = _add_boundary(cdm,
                                 bc_type,
                                 str(boundary+f"{bc.components}").encode('utf8'),
                                 "UW_Boundaries".encode('utf8'),
@@ -8460,8 +9844,7 @@ class SNES_MultiComponent(SolverBaseClass):
                                 <void (*)() noexcept>NULL,
                                 NULL,
                                 1,
-                                <const PetscInt *> &ind,
-                                NULL, )
+                                <const PetscInt *> &ind)
 
             self.natural_bcs[index] = self.natural_bcs[index]._replace(PETScID=bc, boundary_label_val=ind)
 
@@ -8481,7 +9864,7 @@ class SNES_MultiComponent(SolverBaseClass):
             fn_index = self.ext_dict.ebc[sympy.Matrix([[bc.fn]]).as_immutable()]
             num_constrained_components = bc.components.shape[0]
             comps_view = bc.components
-            bc = PetscDSAddBoundary_UW(cdm.dm,
+            bc = _add_boundary(cdm,
                                 bc_type,
                                 str(boundary+f"{bc.components}").encode('utf8'),
                                 "UW_Boundaries".encode('utf8'),
@@ -8491,8 +9874,7 @@ class SNES_MultiComponent(SolverBaseClass):
                                 <void (*)() noexcept>ext.fns_bcs[fn_index],
                                 NULL,
                                 1,
-                                <const PetscInt *> &ind,
-                                NULL, )
+                                <const PetscInt *> &ind)
 
             self.essential_bcs[index] = self.essential_bcs[index]._replace(PETScID=bc, boundary_label_val=value)
 
@@ -8651,11 +10033,16 @@ class SNES_MultiComponent(SolverBaseClass):
 
                 bd_G0 = sympy.zeros(Nc, Nc)
                 bd_G1 = sympy.zeros(Nc * Nc, cdim)
+                # The tangent is taken of the unwrapped term, as for the volume flux: a
+                # named expression in fn_f (the viscosity in a Nitsche penalty) was a
+                # constant to the derivative, and the tangent missed its dependence on
+                # the unknowns (#1162). The residual stays exact.
+                bd_f0_jac = list(self._jacobian_source(sympy.Array(bd_f0_list)))
                 for fc in range(Nc):
                     for gc in range(Nc):
-                        bd_G0[fc, gc] = diff_wrt_field(bd_f0_list[fc], U_list[gc])
+                        bd_G0[fc, gc] = diff_wrt_field(bd_f0_jac[fc], U_list[gc])
                         for df in range(cdim):
-                            bd_G1[fc * Nc + gc, df] = diff_wrt_field(bd_f0_list[fc], L[gc, df])
+                            bd_G1[fc * Nc + gc, df] = diff_wrt_field(bd_f0_jac[fc], L[gc, df])
 
                 bc.fns["uu_G0"] = sympy.ImmutableMatrix(bd_G0)
                 bc.fns["uu_G1"] = sympy.ImmutableMatrix(bd_G1)
@@ -8760,49 +10147,38 @@ class SNES_MultiComponent(SolverBaseClass):
                 _has_f1 = "u_F1" in bc.fns
 
                 if _has_f1:
-                    UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0,
                                     ext.fns_bd_residual[i_bd_res[bc.fns["u_f0"]]],
                                     ext.fns_bd_residual[i_bd_res[bc.fns["u_F1"]]],
-                                    )
+                                    ))
                 else:
-                    UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0,
                                     ext.fns_bd_residual[i_bd_res[bc.fns["u_f0"]]],
                                     NULL,
-                                    )
+                                    ))
 
                 if _has_f1:
-                    UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G2"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G3"]]],
-                                    )
+                                    ))
                 else:
-                    UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
                                     NULL, NULL,
-                                    )
+                                    ))
 
-                if _has_f1:
-                    UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
-                                    0, 0, 0,
-                                    ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
-                                    ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
-                                    ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G2"]]],
-                                    ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G3"]]],
-                                    )
-                else:
-                    UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
-                                    0, 0, 0,
-                                    ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
-                                    ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
-                                    NULL, NULL,
-                                    )
+                # no UW_PetscDSSetBdJacobianPreconditioner: the Jacobian and the
+                # preconditioner are one matrix here, and a boundary preconditioner
+                # registered beside the Jacobian is assembled into it too, so the term
+                # entered twice (#1065)
 
         if verbose:
             print(f"Weak form (DS)", flush=True)
@@ -8833,7 +10209,7 @@ class SNES_MultiComponent(SolverBaseClass):
             self.snes.setOptionsPrefix(self.petsc_options_prefix)
             self.snes.setFromOptions()
 
-            UW_DMPlexSetSNESLocalFEM(cdm.dm, PETSC_FALSE, NULL)
+            CHKERRQ( UW_DMPlexSetSNESLocalFEM(cdm.dm, PETSC_FALSE, NULL) )
 
         self.is_setup = True
         self._form_facts = None     # forms (re)built: cached symbolic facts are stale
@@ -8864,6 +10240,14 @@ class SNES_MultiComponent(SolverBaseClass):
             ``consistent_jacobian=True``. A cold start of a nonlinear flux takes
             ONE automatically; ``picard=N`` asks for N, ``picard=-1`` for none.
             Keyword only in practice: it follows every other argument.
+
+        Notes
+        -----
+        Every solve reads ``petsc_options`` (and ``tolerance``, which writes
+        into them) afresh, so a value set between solves applies to the next
+        one. A setting made on ``self.snes`` directly through petsc4py, for a
+        key the options also hold, is overwritten at the next solve: set it
+        through ``petsc_options`` (#1078).
         """
 
 
@@ -8901,7 +10285,13 @@ class SNES_MultiComponent(SolverBaseClass):
         ierr = DMSetAuxiliaryVec_UW(dm.dm, NULL, 0, 0, cmesh_lvec.vec); CHKERRQ(ierr)
 
         self._update_constants(record=True)
+        # read the options now, not only at the first build: a tolerance or an option
+        # set after a solve applies to the next one, as on Stokes (#1078)
+        self.snes.setFromOptions()
 
+        # one matrix for the Jacobian and the preconditioner, or the natural BCs
+        # reach only one of them (#1070)
+        self._refuse_a_separate_preconditioner_matrix()
         self._snes_solve_with_retries(gvec, divergence_retries, verbose)
 
         lvec = self.dm.getLocalVec()
@@ -8926,10 +10316,42 @@ class SNES_MultiComponent(SolverBaseClass):
 
         self._record_convergence_status()
 
+        # last: under -W error they raise on rank 0 only, after every rank has
+        # recorded the solve
+        self._warn_on_diverged_solve()
+        self._warn_on_capped_sub_solves()
+
         return
 
 
 ### =================================
+
+def _stokes_default_units():
+    """Units for the velocity and pressure a Stokes solver creates for itself:
+    ``("m/s", "Pa")`` in a model with reference quantities, ``(None, None)`` in a
+    model without units.
+
+    A Stokes solve needs stress, so a units model must give length, time and
+    mass scales. A model with length and time only is purely kinematic: it can
+    run advection or diffusion, but a dynamic solver in it would get a velocity
+    with units and a pressure without, and is refused (ruling, 2026-11-13).
+    Called on every construction, whatever fields are passed.
+    """
+    orchestration_model = uw.get_default_model()
+    if not orchestration_model.has_units():
+        return None, None
+    scales = set(orchestration_model.get_fundamental_scales() or {})
+    missing = [s for s in ("length", "time", "mass") if s not in scales]
+    if missing:
+        raise ValueError(
+            "Stokes needs length, time and mass scales in a model with reference "
+            f"quantities; this model has no {' or '.join(missing)} scale. Add one "
+            "to set_reference_quantities, e.g. viscosity=uw.quantity(1e21, 'Pa*s') "
+            "or mass=uw.quantity(1e24, 'kg'). A model with length and time only is "
+            "kinematic: it can run advection and diffusion, but not a solver that "
+            "needs stress.")
+    return "m/s", "Pa"
+
 
 class SNES_Stokes_SaddlePt(SolverBaseClass):
     r"""
@@ -9048,6 +10470,11 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             inner_self._owning_solver.is_setup = False
             return
 
+    #: True for a solver whose momentum flux ``F1`` adds
+    #: :meth:`_coupled_momentum_flux` (``SNES_Stokes``); a solver that builds
+    #: its own ``F1`` leaves it False and ``add_coupled_field`` refuses a
+    #: ``momentum_flux`` instead of dropping it.
+    _F1_carries_coupled_momentum_flux = False
 
     @timing.routine_timer_decorator
     def __init__(self,
@@ -9084,6 +10511,14 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         self._multipliers = []
         self._multiplier_screening = []
         self._block_constraint_bcs = []
+        # Extra volume fields solved monolithically with (u, p): the micro-
+        # structure of a generalised continuum (a micromorphic plastic-strain
+        # field, a Cosserat micro-rotation). Registered by add_coupled_field as DM
+        # fields after the multipliers. EMPTY for ordinary Stokes — every path
+        # that reads it is guarded by `if self._coupled_fields:` so that the
+        # emitted DS and C source are bit-identical to the 2-field solver.
+        self._coupled_fields = []
+        self._coupled_essential_bcs = []
         # Give the Lagrange-multiplier (lambda) block its own viscosity-scaled
         # Schur preconditioner. The constraint Schur complement S_lambda = C A^-1 C^T
         # scales as 1/mu (since A ~ mu K), exactly like the pressure Schur S_p ~ mu^-1 M_p
@@ -9117,13 +10552,55 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
 
         self._degree = degree
 
-        ## Any problem with U,P, just define our own
-        if velocityField == None or pressureField == None:
+        ## Create whichever of U, P was not passed, and keep the one that was (#844).
+        ## In a model whose scales cover them, the created fields carry units (m/s,
+        ## Pa), so the default path never builds a unitless field in a units model.
+        ## A field passed alone must match `degree`: the one created beside it
+        ## takes its degree from `degree` (velocity `degree`, pressure
+        ## `degree - 1`), and a passed field of another degree is refused rather
+        ## than paired with one that does not match it.
+        u_units, p_units = _stokes_default_units()   # refuses a kinematic model
+        if (velocityField is None) != (pressureField is None):
+            if velocityField is not None and velocityField.degree != degree:
+                raise ValueError(
+                    f"Stokes: velocityField '{velocityField.clean_name}' has degree "
+                    f"{velocityField.degree}, but degree={degree}, so the pressure "
+                    f"created beside it would have degree {degree - 1}. Pass "
+                    f"degree={velocityField.degree}, or pass both fields (#844).")
+            if pressureField is not None and pressureField.degree != degree - 1:
+                # A P0 pressure would pair with a P1 velocity, which locks; point
+                # to the stable P2/P1 pair instead.
+                advice = (f"Pass degree={pressureField.degree + 1}"
+                          if pressureField.degree >= 1 else
+                          "A P0 pressure locks against the P1 velocity degree=1 "
+                          "would create; pass a P1 pressure with degree=2 (P2/P1)")
+                raise ValueError(
+                    f"Stokes: pressureField '{pressureField.clean_name}' has degree "
+                    f"{pressureField.degree}, but degree={degree} asks for a pressure "
+                    f"of degree {degree - 1} beside the velocity created here. "
+                    f"{advice}, or pass both fields (#844).")
+        # A P1 velocity on simplices is refused, on either path (ruling,
+        # 2026-11-15): it pairs stably with no pressure offered here. Q1 on
+        # quads is not refused. The verdict is reduced, so every rank raises.
+        u_degree = velocityField.degree if velocityField is not None else degree
+        from mpi4py import MPI as _MPI
+        p1_on_simplices = bool(uw.mpi.comm.allreduce(
+            int(bool(self.mesh.isSimplex) and u_degree == 1), op=_MPI.MAX))
+        if p1_on_simplices:
+            raise ValueError(
+                f"{type(self).__name__}: a velocity of degree 1 on a simplex mesh is "
+                f"refused (ruling, 2026-11-15: degree=1 is an incomplete "
+                f"specification there). A P1 velocity on triangles or tetrahedra "
+                f"pairs stably with no pressure offered here. Use degree=2, the "
+                f"P2/P1 Taylor-Hood pair, or a quadrilateral mesh for Q1.")
+        if velocityField is None or pressureField is None:
 
             # Note, ensure names are unique for each solver type
             i = SNES_Stokes_SaddlePt._obj_count
-            self.Unknowns.u = uw.discretisation.MeshVariable(f"V{i}", self.mesh, self.mesh.dim, degree=degree, varsymbol=rf"{{\mathbf{{u}}^{{[{i}]}} }}" )
-            self.Unknowns.p = uw.discretisation.MeshVariable(f"P{i}", self.mesh, 1, degree=degree-1, continuous=p_continuous, varsymbol=rf"{{\mathbf{{p}}^{{[{i}]}} }}")
+            if velocityField is None:
+                self.Unknowns.u = uw.discretisation.MeshVariable(f"V{i}", self.mesh, self.mesh.dim, degree=degree, varsymbol=rf"{{\mathbf{{u}}^{{[{i}]}} }}", units=u_units)
+            if pressureField is None:
+                self.Unknowns.p = uw.discretisation.MeshVariable(f"P{i}", self.mesh, 1, degree=degree-1, continuous=p_continuous, varsymbol=rf"{{\mathbf{{p}}^{{[{i}]}} }}", units=p_units)
 
             if self.verbose and uw.mpi.rank == 0:
                 print(f"SNES Saddle Point Solver {self.instance_number}: creating new mesh variables for unknowns")
@@ -9266,6 +10743,529 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         # this attrib records if we need to re-setup
         self.is_setup = False
 
+    def add_coupled_field(self, field, F0, F1=None, momentum_flux=None):
+        r"""Solve an extra volume field together with velocity and pressure.
+
+        The field :math:`c` (a scalar or vector ``MeshVariable`` on this mesh)
+        gets its own weak-form equation, assembled in the same Newton system as
+        Stokes,
+
+        .. math::
+
+            \int_\Omega \left( F_0 \, \psi + F_1 \cdot \nabla\psi \right) d\Omega = 0
+            \quad \forall \psi ,
+
+        with the PETSc sign convention (a Poisson equation has :math:`F_0 = -f`,
+        :math:`F_1 = \kappa\nabla c`). ``F0`` and ``F1`` may depend on ``u``,
+        ``p``, :math:`c` and their gradients; every Jacobian block between this
+        field and the others is derived from them, and follows
+        ``consistent_jacobian`` like the Stokes blocks. Without a boundary
+        condition the field carries the natural one, :math:`F_1\cdot n = 0`.
+
+        This is how a generalised continuum enters the momentum balance: a
+        micromorphic plastic-strain field that gives a yield law its length
+        scale, or a Cosserat micro-rotation whose skew stress
+        (``momentum_flux``) is added to the momentum flux :math:`\sigma`.
+
+        Parameters
+        ----------
+        field : MeshVariable
+            The coupled unknown: scalar or vector, any degree and continuity.
+        F0 : sympy expression or Matrix
+            Pointwise residual, one entry per component of ``field``.
+        F1 : sympy Matrix, optional
+            Flux residual, shape ``(components, dim)``. ``None`` means zero.
+        momentum_flux : sympy Matrix, optional
+            A ``(dim, dim)`` stress added to the momentum flux :math:`F_1`.
+
+        Returns
+        -------
+        MeshVariable
+            ``field``.
+
+        Examples
+        --------
+        A smoothed strain-rate invariant :math:`\chi - l^2 \nabla^2 \chi = \dot\varepsilon_{II}`
+        solved in the same system as the flow::
+
+            chi = uw.discretisation.MeshVariable("chi", mesh, 1, degree=1)
+            stokes.add_coupled_field(
+                chi, F0=chi.sym[0] - stokes.Unknowns.Einv2,
+                F1=l**2 * chi.sym.jacobian(mesh.CoordinateSystem.N))
+        """
+        dim = self.mesh.dim
+        if field.mesh is not self.mesh:
+            raise ValueError(
+                f"add_coupled_field(): {field.name} lives on a different mesh "
+                f"from this solver")
+        n_components = field.num_components
+        if tuple(field.sym.shape) != (1, n_components):
+            raise ValueError(
+                f"add_coupled_field(): {field.name} must be a scalar or vector "
+                f"variable (its symbol has shape {tuple(field.sym.shape)})")
+
+        F0 = sympy.Matrix(sympy.Array(sympy.sympify(F0)).reshape(1, n_components))
+        if F1 is not None:
+            F1 = sympy.Matrix(sympy.Array(sympy.sympify(F1)).reshape(n_components, dim))
+        if momentum_flux is not None:
+            if not self._F1_carries_coupled_momentum_flux:
+                raise NotImplementedError(
+                    f"add_coupled_field(): {type(self).__name__} builds its own "
+                    f"momentum flux, which does not include a coupled field's "
+                    f"momentum_flux; it would be dropped. Use uw.systems.Stokes.")
+            momentum_flux = sympy.Matrix(
+                sympy.Array(sympy.sympify(momentum_flux)).reshape(dim, dim))
+
+        if any(c.field is field for c in self._coupled_fields):
+            raise ValueError(
+                f"add_coupled_field(): {field.name} is already a coupled field "
+                f"of this solver")
+        field._solver_field_name = f"coupled_{field.clean_name}"
+        self._coupled_fields.append(_CoupledField(field, F0, F1, momentum_flux))
+        self.fields[field._solver_field_name] = field
+        # A new DM field: the discretisation and the solver must be rebuilt.
+        self.is_setup = False
+        self._needs_function_rewire = True
+        return field
+
+    def _set_coupled_equation(self, field, F0, F1=None):
+        """Replace a registered coupled field's equation in place (same field, same
+        DM): its residual and Jacobian kernels are recompiled at the next solve if
+        the expressions changed. Returns whether they did."""
+        # the same normal form add_coupled_field stores, so an unchanged equation
+        # compares equal and costs no rewire
+        n_components = field.num_components
+        F0 = sympy.Matrix(sympy.Array(sympy.sympify(F0)).reshape(1, n_components))
+        if F1 is not None:
+            F1 = sympy.Matrix(sympy.Array(sympy.sympify(F1)).reshape(
+                n_components, self.mesh.dim))
+        for k, coupled in enumerate(self._coupled_fields):
+            if coupled.field is field:
+                same_f1 = ((coupled.F1 is None) == (F1 is None)
+                           and (F1 is None or coupled.F1 == F1))
+                if coupled.F0 == F0 and same_f1:
+                    return False
+                self._coupled_fields[k] = coupled._replace(F0=F0, F1=F1)
+                self._needs_function_rewire = True
+                return True
+        raise ValueError(f"{field.name} is not a coupled field of this solver")
+
+    def remove_coupled_field(self, field):
+        r"""Take a coupled field (and its boundary conditions) off this solver.
+
+        The inverse of :meth:`add_coupled_field`: the field leaves the DM, its
+        equation and Jacobian blocks are dropped, and the solver is rebuilt at the
+        next solve. The ``MeshVariable`` itself is left as it is.
+
+        Parameters
+        ----------
+        field : MeshVariable
+            A field registered with :meth:`add_coupled_field`.
+        """
+        if not any(c.field is field for c in self._coupled_fields):
+            raise ValueError(
+                f"remove_coupled_field(): {field.name} is not a coupled field of "
+                f"this solver")
+        self._coupled_fields = [c for c in self._coupled_fields if c.field is not field]
+        self._coupled_essential_bcs = [(f, bc) for f, bc in self._coupled_essential_bcs
+                                       if f is not field]
+        self.fields.pop(getattr(field, "_solver_field_name", None), None)
+        # One field fewer in the DM: the discretisation and the solver are rebuilt.
+        self.is_setup = False
+        self._needs_function_rewire = True
+
+    def add_coupled_dirichlet_bc(self, conds, boundary, field):
+        r"""Fix the value of a coupled field on a boundary.
+
+        Parameters
+        ----------
+        conds : float, sympy expression or sequence
+            The prescribed value, one entry per component of ``field`` (``None``
+            leaves a component free). Numbers are taken as non-dimensional.
+        boundary : str
+            Name of the boundary label.
+        field : MeshVariable
+            A field registered with :meth:`add_coupled_field`.
+
+        Examples
+        --------
+        A Cosserat micro-rotation held at zero on a wall::
+
+            stokes.add_coupled_dirichlet_bc(0.0, "Bottom", omega)
+        """
+        if not any(c.field is field for c in self._coupled_fields):
+            raise ValueError(
+                f"add_coupled_dirichlet_bc(): {field.name} is not a coupled field "
+                f"of this solver; register it with add_coupled_field first")
+        # add_condition parses and stores the condition; its field id is
+        # resolved at discretisation, when the coupled field gets its DM id.
+        # (-1: no velocity / pressure rescaling of numeric values.)
+        self.add_condition(-1, "dirichlet", conds, boundary)
+        self._coupled_essential_bcs.append((field, self.essential_bcs.pop()))
+        self.is_setup = False
+
+    def _coupled_momentum_flux(self):
+        """The coupled fields' contribution to the momentum flux (zero without them)."""
+        dim = self.mesh.dim
+        flux = sympy.zeros(dim, dim)
+        for coupled in self._coupled_fields:
+            if coupled.momentum_flux is not None:
+                flux = flux + coupled.momentum_flux
+        return flux
+
+    @staticmethod
+    def _coupled_jacobian_block(f0, f1, values, gradient):
+        r"""PETSc pointwise Jacobian of one row field against one column field.
+
+        ``f0`` is the row residual (``Nf`` entries) and ``f1`` its flux
+        (``Nf x dim``, or ``None``); the column field has component symbols
+        ``values`` (``Ng``) and gradient symbols ``gradient`` (``Ng x dim``).
+        Returns ``(G0, G1, G2, G3)`` in PETSc's flat layout
+
+        * ``G0[fc, gc] = d f0[fc] / d c[gc]``
+        * ``G1[fc*Ng + gc, dg] = d f0[fc] / d grad_c[gc, dg]``
+        * ``G2[fc*Ng + gc, df] = d f1[fc, df] / d c[gc]``
+        * ``G3[fc*Ng + gc, df*dim + dg] = d f1[fc, df] / d grad_c[gc, dg]``
+
+        (see ``docs/developer/subsystems/petsc-jacobian-layout.md``), with a
+        block that is identically zero returned as ``None`` so that it is
+        registered as NULL rather than compiled.
+        """
+        f0 = sympy.Array(f0)
+        f0 = f0.reshape(f0._loop_size)
+        Nf = len(f0)
+        Ng = len(values)
+        dim = gradient.shape[1]
+
+        G0 = sympy.zeros(Nf, Ng)
+        G1 = sympy.zeros(Nf * Ng, dim)
+        G2 = sympy.zeros(Nf * Ng, dim)
+        G3 = sympy.zeros(Nf * Ng, dim * dim)
+        for gc in range(Ng):
+            d_value = diff_wrt_field(f0, values[gc])
+            for fc in range(Nf):
+                G0[fc, gc] = d_value[fc]
+            for dg in range(dim):
+                d_gradient = diff_wrt_field(f0, gradient[gc, dg])
+                for fc in range(Nf):
+                    G1[fc * Ng + gc, dg] = d_gradient[fc]
+        if f1 is not None:
+            f1 = sympy.Array(f1).reshape(Nf, dim)
+            for gc in range(Ng):
+                d_value = diff_wrt_field(f1, values[gc])
+                for fc in range(Nf):
+                    for df in range(dim):
+                        G2[fc * Ng + gc, df] = d_value[fc, df]
+                for dg in range(dim):
+                    d_gradient = diff_wrt_field(f1, gradient[gc, dg])
+                    for fc in range(Nf):
+                        for df in range(dim):
+                            G3[fc * Ng + gc, df * dim + dg] = d_gradient[fc, df]
+
+        return tuple(None if G.is_zero_matrix else sympy.ImmutableMatrix(G)
+                     for G in (G0, G1, G2, G3))
+
+    def pressure_split(self, *, jumps, normals, tolerance=1e-10):
+        r"""Lift prescribed pressure jumps on fitted triangle/tetrahedron facets.
+
+        .. note::
+           Experimental and opt-in. No convergence theorem is claimed. The
+           split is built once from the mesh geometry and must be built again
+           after the mesh geometry or topology changes; a solve warns when the
+           geometry has changed since the split was built.
+
+        Parameters
+        ----------
+        jumps : mapping
+            Interface name to scalar :math:`[p]=p^+-p^-`. Each value is a
+            SymPy expression, continuous scalar MeshVariable on this mesh,
+            constant, or callable taking an ``(N, dim)`` coordinate array.
+            Values are sampled at interface vertices and interpolated P1.
+        normals : mapping
+            Matching names to vectors pointing from the minus to plus side.
+            Expressions, constant vectors and coordinate callables are accepted.
+            These select the side orientation; the extracted sheet is normal
+            to the fitted facets, with no tangential sheet-force extraction.
+        tolerance : float
+            Relative tolerance for jump compatibility around vertex-star cycles.
+
+        Returns
+        -------
+        named tuple
+            ``pressure_jump`` (:math:`p_J`), ``pressure_jump_field`` (DG P1),
+            ``regular_force`` (DG P0), ``natural_datum``, ``physical_pressure``,
+            ``pressure_jump_integral`` and ``checks``.
+
+        Notes
+        -----
+        Call collectively, with the same interface names on every rank, before
+        solving. Continuous P1 pressure represents :math:`q` in :math:`p=q+p_J`.
+        Replace the prescribed normal sheet load :math:`[p]n\delta_\Gamma`
+        by ``split.regular_force.sym`` added to any regular body force. Do not
+        retain that sheet load. Add ``split.natural_datum`` to the original
+        UW3 exterior natural datum on natural components; prescribed velocity
+        needs no traction correction. Use ``split.physical_pressure`` for
+        total-pressure diagnostics and include its lift integral in the gauge.
+
+        Affine interface-fitted simplices and nondimensional data are required.
+        Closed, boundary-to-boundary, finite and intersecting interfaces use
+        the same nodal construction. Finite tips/rims and junction cycles must
+        have compatible jumps; incompatible data are rejected collectively.
+        Geometry cutting through cells and unknown flow-dependent jumps require
+        additional interface discretisation/coupling and are not inferred here.
+        This lifts a pressure discontinuity with continuous velocity, not slip.
+        The lift is defined up to a continuous P1 field absorbed by q; no
+        harmonic extension or convergence rate is assumed.
+
+        References
+        ----------
+        Chang and Kwak (2009), "Extraction method for Stokes Flow with jumps
+        in the pressure", https://arxiv.org/abs/0911.4769, Sections 2--3.
+        Their extraction principle motivates this API; its vertex-star DG P1
+        lift differs from their harmonic extension and CR discretisation.
+        """
+        from underworld3.utilities._pressure_split import _create_pressure_split
+        return _create_pressure_split(self, jumps, normals, tolerance)
+
+    def cylindrical_pressure_lifting(self, *, interface, outer,
+                                     wavenumber, amplitude, quadrature_points):
+        r"""Construct an exact-circle pressure lift and moment-equivalent force.
+
+        .. note::
+           Experimental and opt-in. No stability or convergence theorem is
+           claimed for this construction; convergence studies against analytic
+           annulus solutions are still to be recorded in this repository.
+
+        Parameters
+        ----------
+        interface, outer : str
+            Boundary names of the fitted circular sheet and the outer wall.
+            Their circles are the ones the mesh declares
+            (:meth:`~underworld3.discretisation.Mesh.analytic_surface`), centred
+            at the origin, with the outer radius larger. A boundary the mesh
+            does not declare as such a circle is refused.
+        wavenumber : int
+            Azimuthal cosine mode of the prescribed radial sheet load.
+        amplitude : float
+            Sheet amplitude in :math:`f=-A\cos(n\theta)e_r\delta(r-R)`.
+        quadrature_points : int
+            Points per direction in circular-cut quadrature.
+
+        Returns
+        -------
+        named tuple
+            ``pressure_jump``, ``regular_force`` (DG P2 MeshVariable),
+            ``natural_datum``, ``pressure_jump_integral`` and ``checks``.
+            Reconstruct physical pressure as :math:`p=q+p_J`. Assign the
+            force and register ``natural_datum`` on the natural outer-wall
+            components. This term is :math:`-p_J\Gamma` and does not vanish on
+            outer chords. Fully prescribed velocity has zero test trace, so
+            no outer natural datum is registered for zero-slip walls.
+
+        Notes
+        -----
+        Only nondimensional mesh coordinates, fields and input scalars are
+        supported; active reference-unit scaling is unsupported.
+
+        Explicitly selected correction for affine 2D P2/continuous-P1 annuli,
+        constant viscosity and a fitted circular sheet. No analytical Stokes
+        solution enters construction. Call collectively on every rank.
+
+        References
+        ----------
+        K. S. Chang and D. Y. Kwak (2009), "Extraction method for Stokes
+        Flow with jumps in the pressure", arXiv:0911.4769,
+        https://arxiv.org/abs/0911.4769, Section 2, equations (4)-(6).
+        The pressure split motivates this method. The radial lift, circular-cut
+        load integration and outer-chord natural datum are UW3 adaptations,
+        not the paper's harmonic-extension/CR scheme.
+        """
+        from underworld3.utilities._cylindrical_pressure import _create_circular_pressure_lift
+        from underworld3.utilities._cylindrical_dirichlet import _declared_circle_radius
+        if self.u.degree != 2 or not self.u.continuous or self.p.degree != 1 or not self.p.continuous:
+            raise ValueError("Circular pressure lifting requires continuous P2/P1 fields.")
+        interface_radius = _declared_circle_radius(self.mesh, interface)
+        outer_radius = _declared_circle_radius(self.mesh, outer)
+        return _create_circular_pressure_lift(self.mesh, interface_radius, outer_radius,
+                                             wavenumber, amplitude, quadrature_points)
+
+    def add_cylindrical_wall_transfer(self, *, boundary, sign,
+                                      viscosity, pressure_jump, quadrature):
+        r"""Register lagged free-slip transfer to a physical circular wall.
+
+        .. note::
+           Experimental and opt-in. No stability or convergence theorem is
+           claimed for this construction; convergence studies against analytic
+           annulus solutions are still to be recorded in this repository.
+
+        Parameters
+        ----------
+        boundary : str
+            Complete exterior circular boundary label. Its circle is the one
+            the mesh declares
+            (:meth:`~underworld3.discretisation.Mesh.analytic_surface`),
+            centred at the origin; a boundary the mesh does not declare as
+            such a circle is refused.
+        sign : int
+            Domain-outward normal orientation: -1 inner, +1 outer.
+        viscosity : float
+            Positive constant viscosity, matching the constitutive model.
+        pressure_jump : scalar expression or scalar P1 MeshVariable
+            Known pressure lift in :math:`p=q+p_J`; pass zero without splitting.
+            Accepts the coordinate expression from cylindrical_pressure_lifting
+            or the DG P1 field from pressure_split. Cell-side values are used
+            for discontinuous fields; no analytical Stokes state is required.
+        quadrature : int
+            Gauss points per boundary edge, at least three.
+
+        Returns
+        -------
+        object
+            Wall handle for :meth:`solve_cylindrical_wall_updates`.
+
+        Notes
+        -----
+        Requires nondimensional continuous P2 velocity/P1 regular pressure on
+        affine triangles. Replaces ordinary free-slip registration on this wall.
+        Registers a rotated normal datum and a tangential natural datum, then
+        updates them from numerical cell gradients/Hessians: the normal shift
+        is :math:`-s(R-r)\partial_r u_r`, the shear shift
+        :math:`-(R-r)\partial_r\sigma_{r\theta}`. Polygon-facet loads preserve
+        tangential P2 nodal moments, zero net flux and zero rotation torque.
+        The method does not recover boundary traction or compute topography.
+
+        References
+        ----------
+        Atallah, Canuto and Scovazzi (2020), CMAME 372, 113341,
+        https://doi.org/10.1016/j.cma.2020.113341, Section 2.2, equations
+        (8)--(13), motivates Taylor transfer. This strong, lagged mixed-slip
+        adaptation is not their Nitsche method; no convergence theorem is
+        claimed. Check physical-circle residuals in the solve history.
+        """
+        from underworld3.utilities._cylindrical_wall import _add_cylindrical_wall_transfer
+        return _add_cylindrical_wall_transfer(self, boundary=boundary,
+            sign=sign, viscosity=viscosity, pressure_jump=pressure_jump,
+            quadrature=quadrature)
+
+    def solve_cylindrical_wall_updates(self, *, walls, updates):
+        """Solve with lagged free-slip conditions on both physical circles.
+
+        .. note::
+           Experimental and opt-in. No stability or convergence theorem is
+           claimed for this construction; convergence studies against analytic
+           annulus solutions are still to be recorded in this repository.
+
+        Parameters
+        ----------
+        walls : mapping
+            Names to this system's inner and outer wall handles.
+        updates : int
+            Nonnegative update count; performs ``updates + 1`` Stokes solves.
+
+        Returns
+        -------
+        list of dict
+            Solver verdict, pressure gauge, update changes and true-circle
+            normal-velocity/shear-stress RMS after every solve. The iteration
+            count is explicit, not a convergence guarantee.
+
+        Notes
+        -----
+        Enable ``petsc_use_pressure_nullspace`` before solving. Existing rotated
+        solver settings are retained. No analytical solution enters the updates.
+
+        If the mesh coordinates moved since the walls were registered, each
+        wall's geometry is built again from the circle the mesh declares and
+        its lagged datum restarts from zero; if the move released the
+        declaration (:meth:`~underworld3.discretisation.Mesh.deform`, a direct
+        coordinate write), the solve is refused with the reason.
+        """
+        from underworld3.utilities._cylindrical_wall import _solve_with_wall_updates
+        return _solve_with_wall_updates(self, walls, updates)
+
+    def add_cylindrical_zero_slip_transfer(self, *, boundary, sign, quadrature):
+        r"""Register a full-vector zero-slip datum shifted to a physical circle.
+
+        .. note::
+           Experimental and opt-in. No stability or convergence theorem is
+           claimed for this construction; convergence studies against analytic
+           annulus solutions are still to be recorded in this repository.
+
+        Parameters
+        ----------
+        boundary : str
+            Complete exterior circular boundary label. Its circle is the one
+            the mesh declares
+            (:meth:`~underworld3.discretisation.Mesh.analytic_surface`),
+            centred at the origin; a boundary the mesh does not declare as
+            such a circle is refused.
+        sign : int
+            Domain-outward orientation: -1 inner, +1 outer.
+        quadrature : int
+            Gauss points per edge for physical-circle audits, at least three.
+
+        Returns
+        -------
+        object
+            Handle for :meth:`solve_cylindrical_zero_slip_updates`.
+
+        Notes
+        -----
+        Requires nondimensional affine triangles with continuous P2/P1 fields.
+        Replaces ordinary zero-slip registration on this wall. The lagged
+        essential datum is the complete P2 continuation
+        :math:`u_h(x)-u_h(Rx/|x|)`. Both walls receive one joint zero-flux
+        projection; vertex constraints remain zero. Pressure splitting is
+        independent and needs no exterior traction datum on zero-slip walls.
+
+        References
+        ----------
+        Ruas (2019), CAMWA 77(6), 1756--1769,
+        https://doi.org/10.1016/j.camwa.2018.05.029, Sections 2/4, equations
+        (29)--(30), provides a true-boundary trial-constraint precedent.
+        Atallah et al. (2020), https://doi.org/10.1016/j.cma.2020.113341,
+        Section 2.2, motivates the Taylor shift. The lagged symmetric-stress
+        scheme and joint flux projection are adaptations, not their theorems.
+        """
+        from underworld3.utilities._cylindrical_dirichlet import _add_cylindrical_zero_slip_transfer
+        return _add_cylindrical_zero_slip_transfer(self, boundary=boundary,
+            sign=sign, quadrature=quadrature)
+
+    def solve_cylindrical_zero_slip_updates(self, *, walls, updates):
+        """Solve with jointly flux-compatible shifted zero-slip data.
+
+        .. note::
+           Experimental and opt-in. No stability or convergence theorem is
+           claimed for this construction; convergence studies against analytic
+           annulus solutions are still to be recorded in this repository.
+
+        Parameters
+        ----------
+        walls : mapping
+            Names to this system's inner and outer zero-slip wall handles.
+        updates : int
+            Nonnegative update count; performs ``updates + 1`` standard solves.
+
+        Returns
+        -------
+        list of dict
+            Solver verdict, joint flux projection, update changes and true-circle
+            full-velocity residuals. Inspect these for fixed-point convergence.
+
+        Notes
+        -----
+        Enable ``petsc_use_pressure_nullspace`` before solving. No rotated
+        constraints, torque correction, pressure or traction recovery is added.
+
+        If the mesh coordinates moved since the walls were registered, each
+        wall's geometry is built again from the circle the mesh declares and
+        its lagged datum restarts from zero; if the move released the
+        declaration (:meth:`~underworld3.discretisation.Mesh.deform`, a direct
+        coordinate write), the solve is refused with the reason.
+        """
+        from underworld3.utilities._cylindrical_dirichlet import _solve_cylindrical_zero_slip_updates
+        return _solve_cylindrical_zero_slip_updates(self, walls=walls, updates=updates)
+
     def add_nitsche_bc(self, conds=None, boundary=None, direction=None, normal=None,
                        gamma=12.5, theta=1, mask=None, local_h=True, g=None):
         r"""Add Nitsche weak enforcement of a velocity constraint along a direction.
@@ -9287,7 +11287,10 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
           (boundary traction projected onto constraint direction)
         - Symmetry: :math:`-\theta \mu` adjoint consistency term
         - Pressure: :math:`p \, (\mathbf{n} \cdot \mathbf{d}) \, \mathbf{d}` on velocity
-          and :math:`(\mathbf{n} \cdot \mathbf{d})(\mathbf{u} \cdot \mathbf{d} - g)` on pressure
+          and :math:`-(\mathbf{n} \cdot \mathbf{d})(\mathbf{u} \cdot \mathbf{d} - g)` on pressure.
+          The volume terms are :math:`-p \, \nabla \cdot \mathbf{v}` in the momentum
+          rows and :math:`+q \, \nabla \cdot \mathbf{u}` in the continuity rows, and
+          the two wall terms are in the same relation.
 
         Parameters
         ----------
@@ -9380,6 +11383,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         conds, boundary = self._value_first_bc_args(
             "add_nitsche_bc", conds, boundary, alias=g)
         g = conds
+        self._check_a_scalar_wall_datum(g, boundary, "add_nitsche_bc")
 
         self.is_setup = False
 
@@ -9453,60 +11457,75 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                 "Nitsche mesh size parameter (global)",
             ).sym
 
-        # Penalty scale from the constitutive model: use K (the stiffness /
-        # preconditioner scale) rather than .viscosity — for the transverse-
-        # isotropic models .viscosity now reports the yield-limited WEAK-PLANE
-        # eta_1 (issue #463), which would under-scale the penalty; K is the
-        # bulk eta_0 there and identical to .viscosity for isotropic models.
-        mu = self.constitutive_model.K
+        def _nitsche_terms():
+            # Penalty scale from the constitutive model: use K (the stiffness /
+            # preconditioner scale) rather than .viscosity — for the transverse-
+            # isotropic models .viscosity reports the yield-limited WEAK-PLANE
+            # eta_1 (issue #463), which would under-scale the penalty; K is the
+            # bulk eta_0 there and identical to .viscosity for isotropic models.
+            mu = self.constitutive_model.K
 
-        # Constitutive flux (stress tensor) — includes VE history if active
-        flux = self._constitutive_model.flux  # dim x dim Matrix
+            # Constitutive flux (stress tensor), with the VE history when the
+            # model is elastic. K and the flux are read when the terms are
+            # built, which the solver repeats when it builds its pointwise
+            # functions (_refresh_nitsche_terms): the boundary then reads the
+            # model the volume reads (not a grad-div penalty or DEVSS term). A
+            # viscoelastic model is elastic only once its step is set, which a
+            # solve does after this call (#1391).
+            flux = self._constitutive_model.flux  # dim x dim Matrix
 
-        # Traction projected onto constraint direction:
-        # t_d = (σ·n)·d = sum_{ij} flux[i,j] * n[j] * d[i]
-        t_d = sum(
-            flux[i, j] * n[j] * d[i]
-            for i in range(dim) for j in range(dim)
-        )
+            # Traction projected onto constraint direction:
+            # t_d = (σ·n)·d = sum_{ij} flux[i,j] * n[j] * d[i]
+            t_d = sum(
+                flux[i, j] * n[j] * d[i]
+                for i in range(dim) for j in range(dim)
+            )
 
-        # f0_bd: velocity boundary residual (value term)
-        # = penalty + consistency + pressure flux
-        f0_components = []
-        for c in range(dim):
-            f0_c = (gamma * mu / h_sym) * constraint * d[c]    # penalty
-            f0_c -= t_d * d[c]                                   # consistency
-            f0_c += p_sym * n_dot_d * d[c]                       # pressure flux
-            f0_components.append(f0_c)
-
-        fn_f = sympy.Matrix(f0_components).as_immutable()
-
-        # f1_bd: velocity boundary residual (gradient term) — symmetry
-        fn_F = None
-        if theta != 0:
-            f1_components = sympy.zeros(dim, dim)
+            # f0_bd: velocity boundary residual (value term)
+            # = penalty + consistency + pressure flux
+            f0_components = []
             for c in range(dim):
-                for dd in range(dim):
-                    f1_components[c, dd] = -theta * mu * (
-                        n[dd] * constraint * d[c] + d[c] * constraint * n[dd]
-                    )
-            fn_F = sympy.Matrix(f1_components).as_immutable()
+                f0_c = (gamma * mu / h_sym) * constraint * d[c]    # penalty
+                f0_c -= t_d * d[c]                                   # consistency
+                f0_c += p_sym * n_dot_d * d[c]                       # pressure flux
+                f0_components.append(f0_c)
 
-        # fn_p: pressure boundary residual
-        # Enforces continuity: (n.d)(u.d - g) on boundary
-        # Vanishes when constraint direction is purely tangential
-        fn_p = sympy.Matrix([n_dot_d * constraint]).as_immutable()
+            fn_f = sympy.Matrix(f0_components).as_immutable()
 
-        # Apply mask for one-sided internal boundary application
-        if mask is not None:
-            if hasattr(mask, 'sym'):
-                mask_expr = mask.sym[0, 0]
-            else:
-                mask_expr = mask
-            fn_f = (fn_f * mask_expr).as_immutable()
-            if fn_F is not None:
-                fn_F = (fn_F * mask_expr).as_immutable()
-            fn_p = (fn_p * mask_expr).as_immutable()
+            # f1_bd: velocity boundary residual (gradient term) — symmetry
+            fn_F = None
+            if theta != 0:
+                f1_components = sympy.zeros(dim, dim)
+                for c in range(dim):
+                    for dd in range(dim):
+                        f1_components[c, dd] = -theta * mu * (
+                            n[dd] * constraint * d[c] + d[c] * constraint * n[dd]
+                        )
+                fn_F = sympy.Matrix(f1_components).as_immutable()
+
+            # fn_p: continuity-row boundary residual, -(n.d)(u.d - g).
+            # Its sign pairs it with the pressure flux in f0 as the volume terms are
+            # paired (-p div(v) in the momentum rows, +q div(u) in the continuity
+            # rows). For free slip (d = n, g = 0) the continuity residual summed
+            # over the pressure unknowns is then the flux through the other walls,
+            # whatever the velocity.
+            # Vanishes when constraint direction is purely tangential
+            fn_p = sympy.Matrix([-n_dot_d * constraint]).as_immutable()
+
+            # Apply mask for one-sided internal boundary application
+            if mask is not None:
+                if hasattr(mask, 'sym'):
+                    mask_expr = mask.sym[0, 0]
+                else:
+                    mask_expr = mask
+                fn_f = (fn_f * mask_expr).as_immutable()
+                if fn_F is not None:
+                    fn_F = (fn_F * mask_expr).as_immutable()
+                fn_p = (fn_p * mask_expr).as_immutable()
+
+            return fn_f, fn_F, fn_p
+
+        fn_f, fn_F, fn_p = _nitsche_terms()
 
         # Create the NaturalBC with all terms populated
         BC = namedtuple('NaturalBC', [
@@ -9519,7 +11538,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
 
         self.natural_bcs.append(BC(
             0, components, fn_f, fn_F, fn_p,
-            boundary, -1, "nitsche", -1, {},
+            boundary, -1, "nitsche", -1, {"nitsche_terms": _nitsche_terms},
         ))
 
     # TODO(DESIGN): _setup_history_terms is solver-specific (vector unknowns,
@@ -10202,11 +12221,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         except Exception:
             # Sanctioned: a Jacobian PETSc will not describe yet records "not attached"
             attached = False
-        try:
-            pbcs = sorted({bc.boundary for bc in self._pressure_dirichlet_bcs()})
-        except Exception:
-            # Sanctioned: no pressure field decomposition yet; recorded as none
-            pbcs = []
+        pbcs = sorted({bc.boundary for bc in self._pressure_dirichlet_bcs()})
         cm = getattr(self, "constitutive_model", None)
         reg = {}
         for name in ("plastic_rate_strengthening", "shear_viscosity_min", "yield_stress_min", "strainrate_inv_II_min"):
@@ -10253,6 +12268,14 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                 f"surface or traction boundary, in which case turn the nullspace flag off; "
                 f"a pressure Dirichlet BC for a closed box). Recorded in "
                 f"solve_report.config['gauge'].")
+        geometry_version = getattr(self.mesh, "_geometry_version", 0)
+        for interfaces, built_at in getattr(self, "_pressure_split_geometry", {}).items():
+            if built_at != geometry_version:
+                notes.append(
+                    f"[{self.name}] the pressure split on {', '.join(interfaces)} was built "
+                    f"before the mesh geometry last changed: its lift and regular force are "
+                    f"those of the earlier mesh. Call pressure_split again and use the new "
+                    f"fields.")
         if notes:
             cfg["_warnings"] = notes
         cfg["gauge"] = dict(
@@ -10266,11 +12289,10 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
     def _pressure_dirichlet_bcs(self):
         """Return essential boundary conditions applied to the pressure field."""
 
-        pressure_field_id = getattr(getattr(self, "p", None), "field_id", None)
-        if pressure_field_id is None:
-            raise RuntimeError("Pressure field is unavailable; cannot inspect pressure Dirichlet BCs.")
-
-        return [bc for bc in self.essential_bcs if bc.f_id == pressure_field_id]
+        # A condition carries the solver's field number (velocity 0, pressure 1).
+        # The pressure variable's position among the mesh's variables is another
+        # number: it depends on the order the variables were created in.
+        return [bc for bc in self.essential_bcs if bc.f_id == 1]
 
     def _build_pressure_nullspace_vector(self):
         """Create the constant-pressure basis vector for the coupled Stokes DM."""
@@ -10293,17 +12315,22 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
     def _build_velocity_nullspace_vector(self, mode):
         """Create a velocity nullspace basis vector from a user-supplied mode."""
 
-        mode_values = np.asarray(uw.function.evaluate(mode, self.u.coords_nd), dtype=np.float64)
-        if mode_values.ndim == 1:
-            mode_values = mode_values.reshape(-1, 1)
-        elif mode_values.ndim > 2:
-            mode_values = mode_values.reshape(mode_values.shape[0], -1)
-
-        if mode_values.shape != (self.u.coords_nd.shape[0], self.u.num_components):
+        n_nodes = self.u.coords_nd.shape[0]
+        n_components = self.u.num_components
+        # Checked on the mode's symbolic shape, before any evaluation, so every
+        # rank reaches the same verdict without communicating: a check on the
+        # evaluated array passed on a rank with no nodes and raised on the
+        # others, which then waited in a collective (#1179).
+        n_entries = int(np.prod(sympy.Matrix(mode).shape))
+        if n_entries != n_components:
             raise ValueError(
-                "Velocity nullspace mode evaluation must return an array with shape "
-                f"({self.u.coords_nd.shape[0]}, {self.u.num_components}); got {mode_values.shape}."
-            )
+                f"Velocity nullspace mode {mode} has {n_entries} entries; the velocity "
+                f"field has {n_components} components.")
+
+        mode_values = np.asarray(uw.function.evaluate(mode, self.u.coords_nd), dtype=np.float64)
+        # Laid out by the declared count: reshape(n, -1) cannot infer -1 from an
+        # empty array, which is what raised on a rank with no velocity nodes.
+        mode_values = mode_values.reshape(n_nodes, n_components)
 
         template_vec = self.dm.getGlobalVec()
         try:
@@ -10402,10 +12429,12 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         return self._stokes_nullspace
 
     def _setup_block_fieldsplit_options(self):
-        """Collapse the 3+ field DM to a 2-way velocity | [p,h] Schur split.
+        """Collapse the 3+ field DM to a 2-way [u,c] | [p,h] Schur split.
 
-        We group by DM FIELD INDEX (pc_fieldsplit_0_fields=0,
-        pc_fieldsplit_1_fields=1,2,...) rather than by IS: a field-index split
+        Split 0 holds velocity and any coupled volume fields (add_coupled_field),
+        split 1 pressure and any multipliers. We group by DM FIELD INDEX
+        (pc_fieldsplit_0_fields=0,..., pc_fieldsplit_1_fields=1,2,...) rather
+        than by IS: a field-index split
         keeps the DM-field association, so geometric multigrid / FMG on the
         velocity block can build its interpolation hierarchy (an IS-defined
         split has no DM and PCMG errors out with PETSC_ERR_SUP). The grouped
@@ -10419,22 +12448,55 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         if str(opts.getAll().get("pc_type", "")) != "fieldsplit":
             return  # respect a user's direct (lu) solve of the monolithic system
 
+        group0 = ["0"] + [str(c.field._solver_field_id) for c in self._coupled_fields]
         group1 = ["1"] + [str(cbc.lam._solver_field_id) for cbc in self._block_constraint_bcs]
-        opts["pc_fieldsplit_0_fields"] = "0"
+        opts["pc_fieldsplit_0_fields"] = ",".join(group0)
         opts["pc_fieldsplit_1_fields"] = ",".join(group1)
+        # What this wrote, so a solver that goes back to two fields can take exactly
+        # these away again (_clear_block_fieldsplit_options) and leave the user's own.
+        written = {"pc_fieldsplit_0_fields", "pc_fieldsplit_1_fields"}
 
         # Mirror velocity_->0_ and pressure_->1_, but DON'T clobber any
         # fieldsplit_0_*/fieldsplit_1_* the user set explicitly (so the grouped
         # [p,h] block PC can be overridden directly).
+        #
+        # The velocity block size is NOT mirrored when coupled fields share
+        # split 0: their DOFs interleave with the velocity's, so the split is
+        # not node-blocked in velocity components. A block size there is wrong
+        # (it groups a coupled DOF with a velocity component), and wherever a
+        # rank's split-0 size is odd PETSc refuses it on that rank only, which
+        # leaves the other ranks waiting in a collective.
+        #
+        # TODO(BUG): with multipliers only (split 0 = velocity), the mirrored
+        # fieldsplit_0_mat_block_size survives _withdraw_block_size_if_not_node_blocked,
+        # which removes only the fieldsplit_velocity_ key. Not reproduced yet. Fix:
+        # withdraw the mirrored fieldsplit_0_ key with it.
         allopts = opts.getAll()
         for key, val in list(allopts.items()):
             mirrored = None
+            if self._coupled_fields and key == "fieldsplit_velocity_mat_block_size":
+                continue
             if key.startswith("fieldsplit_velocity_"):
                 mirrored = "fieldsplit_0_" + key[len("fieldsplit_velocity_"):]
             elif key.startswith("fieldsplit_pressure_"):
                 mirrored = "fieldsplit_1_" + key[len("fieldsplit_pressure_"):]
             if mirrored is not None and mirrored not in allopts:
                 opts[mirrored] = None if val in (None, "") else val
+                written.add(mirrored)
+        self._block_fieldsplit_written = (
+            getattr(self, "_block_fieldsplit_written", set()) | written)
+
+    def _clear_block_fieldsplit_options(self):
+        """Remove the grouped-split options :meth:`_setup_block_fieldsplit_options`
+        wrote, once the solver is back to two fields (its last coupled field or
+        multiplier removed): left in place, ``pc_fieldsplit_0_fields`` would name a
+        field the DM no longer has."""
+        written = getattr(self, "_block_fieldsplit_written", None)
+        if not written:
+            return
+        for key in written:
+            self.petsc_options.delValue(key)
+        self._block_fieldsplit_written = set()
 
     def _attach_stokes_nullspace(self):
         """Attach the configured coupled Stokes nullspace to the solver matrices."""
@@ -10640,6 +12702,9 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
 
         sympy.core.cache.clear_cache()
 
+        # Nitsche terms read the model as it is now (#1391).
+        self._refresh_nitsche_terms()
+
         # RESIDUAL: don't unwrap here — getext() lowers it onto the graph of
         # named quantities (constant UWexpressions stay constants[] slots). The
         # JACOBIAN sources are unwrapped separately below (see _jac_source) so
@@ -10826,7 +12891,8 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         self._pu_G1 = sympy.ImmutableMatrix(G1.reshape(dim*dim))  # non-zero
         fns_jacobian += [self._pu_G0, self._pu_G1]
 
-        ## PP block is a preconditioner term, not auto-constructed
+        ## PP block. The preconditioner's term approximates the pressure Schur
+        ## complement (1/mu); it is not part of the Jacobian.
 
         if self.saddle_preconditioner is not None:
             self._pp_G0 = self.saddle_preconditioner
@@ -10834,6 +12900,42 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             self._pp_G0 = 1 / self.constitutive_model.K
 
         fns_jacobian.append(self._pp_G0)
+
+        # The Jacobian's own (1,1) block is the constraint's dependence on the
+        # pressure, dh0/dp (g0), and on its gradient, dh0/d(grad p) (g1). Both are
+        # zero for the incompressible constraint, which then assembles exactly
+        # what it did before. A compressible constraint, div u + p/kappa = 0
+        # (kappa a bulk modulus), has dh0/dp = 1/kappa: without it Newton's step
+        # is wrong in the pressure and the iteration degrades to a fixed point
+        # (84 iterations on a linear problem with the cap raised, DIVERGED_MAX_IT
+        # at the default cap; test_1393). The same term is the Schur complement's
+        # extra part, so the pressure's preconditioner gains its magnitude (a row
+        # written with the opposite sign must not cancel the 1/mu term);
+        # _pp_G0 itself is kept for the multiplier rows that reuse it.
+        PF0_flat = sympy.Array(PF0_jac).reshape(1)
+        dPF0_dp = diff_wrt_field(PF0_flat, p_scalar)[0]
+        dPF0_dGp = [diff_wrt_field(PF0_flat, Gp[0, dg])[0] for dg in range(dim)]
+        self._pp_J_G0 = None
+        self._pp_J_G1 = None
+        self._pp_P_G0 = self._pp_G0
+        if dPF0_dp != 0 or any(term != 0 for term in dPF0_dGp):
+            self._pp_J_G0 = dPF0_dp
+            fns_jacobian.append(self._pp_J_G0)
+            if any(term != 0 for term in dPF0_dGp):
+                self._pp_J_G1 = sympy.ImmutableMatrix(1, dim, dPF0_dGp)
+                fns_jacobian.append(self._pp_J_G1)
+            if dPF0_dp != 0:
+                # a saddle_preconditioner given as a 1x1 matrix is its element
+                if isinstance(self._pp_G0, sympy.MatrixBase):
+                    if self._pp_G0.shape != (1, 1):
+                        raise ValueError(
+                            f"saddle_preconditioner is a {self._pp_G0.shape} matrix; the "
+                            "pressure is a scalar, so it is a scalar or a 1x1 matrix.")
+                    pp_base = self._pp_G0[0, 0]
+                else:
+                    pp_base = self._pp_G0
+                self._pp_P_G0 = pp_base + sympy.Abs(dPF0_dp)
+                fns_jacobian.append(self._pp_P_G0)
 
         self._forward_kernels = (self._uu_G0, self._uu_G1, self._uu_G2, self._uu_G3,
                                  self._up_G0, self._up_G1, self._up_G2, self._up_G3,
@@ -10874,6 +12976,50 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             fns_residual.append(h_F0)
             fns_jacobian.append(hh_G0)
 
+        ## Coupled volume fields (generalised continua). Guarded: no-op for
+        ## ordinary Stokes. Field k has its own residual (f0, f1); the Jacobian
+        ## holds every block touching it: its row against each column field
+        ## (velocity, pressure, every coupled field) and the velocity and
+        ## pressure rows against its column. Blocks are keyed by
+        ## (row, column) with "u", "p" or the coupled field's index k, and a
+        ## block that is identically zero is None (registered as NULL).
+        self._coupled_residuals = []
+        self._coupled_jacobians = {}
+        if self._coupled_fields:
+            columns = {"u": (U_list, L), "p": ([p_scalar], Gp)}
+            rows = {"u": (_f0_flat, F1_for_jac), "p": (PF0_jac, None)}
+            for k, coupled in enumerate(self._coupled_fields):
+                c = coupled.field
+                columns[k] = ([c.sym[0, i] for i in range(c.num_components)],
+                              c.sym.jacobian(self.mesh.CoordinateSystem.N))
+                c_F0 = sympy.ImmutableDenseMatrix(coupled.F0)
+                c_F1 = None if coupled.F1 is None else sympy.ImmutableDenseMatrix(coupled.F1)
+                self._coupled_residuals.append((c_F0, c_F1))
+                fns_residual += [fn for fn in (c_F0, c_F1) if fn is not None]
+                # The frozen (Picard) source is GUARDED: a coupled source is usually
+                # written with the bare invariant Unknowns.Einv2 = sqrt(...), whose
+                # derivative is 0/0 at rest, and the frozen form is differentiated as
+                # written (for the Stokes rows the viscosity is an opaque expression
+                # there, so it never arose). Unguarded, a cold solve's Picard step,
+                # consistent_jacobian=False and the continuation blend all assembled
+                # NaN (2026-10-11). The Newton source is the RAW form unwrapped
+                # (_jacobian_unwrap guards it itself), so the full-Newton tangent is
+                # unchanged; the residual is c_F0 / c_F1 above, also unchanged.
+                rows[k] = tuple(
+                    None if F is None else self._jacobian_source(
+                        sympy.Array(F).applyfunc(_guard_sqrts),
+                        newton_expr=_jacobian_unwrap(sympy.Array(F),
+                                                     route=self._jit_route_in_use()))
+                    for F in (coupled.F0, coupled.F1))
+
+            for row, (f0, f1) in rows.items():
+                for column, (values, gradient) in columns.items():
+                    if row in ("u", "p") and column in ("u", "p"):
+                        continue    # the Stokes blocks, built above
+                    block = self._coupled_jacobian_block(f0, f1, values, gradient)
+                    self._coupled_jacobians[(row, column)] = block
+                    fns_jacobian += [G for G in block if G is not None]
+
         # Now natural bcs (compiled into boundary integral terms)
         # Need to loop on them all ...
 
@@ -10894,7 +13040,11 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                 # explicit-index loops (the old permutedims form transposed
                 # fc/gc here too; harmless only while every natural-BC
                 # tangent happened to be symmetric).
-                bd_f0_list = list(sympy.Array(bc.fn_f).reshape(dim))
+                # The tangent is taken of the unwrapped term, as for the volume flux: a
+                # named expression in fn_f (the viscosity in a Nitsche penalty) was a
+                # constant to the derivative, and the tangent missed its dependence on
+                # the unknowns (#1162). The residual stays exact.
+                bd_f0_list = list(self._jacobian_source(sympy.Array(bc.fn_f).reshape(dim)))
 
                 # uu_G0[fc, gc]         = d bd_F0[fc] / dU[gc]
                 G0 = sympy.zeros(dim, dim)
@@ -10983,7 +13133,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                     fns_bd_jacobian += [bc.fns["up_G2"], bc.fns["up_G3"]]
 
                 # Pressure boundary residual and Jacobians (pu, pp blocks)
-                # Nitsche BCs provide fn_p (pressure boundary residual = u.n - g);
+                # Nitsche BCs provide fn_p (continuity-row boundary residual, g - u.n);
                 # standard natural BCs have fn_p = None → zeros.
                 if hasattr(bc, 'fn_p') and bc.fn_p is not None:
                     bd_PF0 = sympy.Array(bc.fn_p).reshape(1)
@@ -11082,12 +13232,17 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         prim_field_list = [self.u, self.p]
         if self._multipliers:
             prim_field_list = prim_field_list + list(self._multipliers)
+        if self._coupled_fields:
+            # DM field order: velocity, pressure, multipliers, coupled fields
+            prim_field_list = prim_field_list + [c.field for c in self._coupled_fields]
 
         # Essential-BC value functions. (Block-constrained Stokes reduces the
         # interior multiplier DOFs by constraining them directly in the
         # PetscSection — see _constrain_interior_multipliers_in_section — so no
         # extra compiled essential-BC value is needed here.)
         bc_value_fns = [x.fn for x in self.essential_bcs]
+        if self._coupled_essential_bcs:
+            bc_value_fns = bc_value_fns + [bc.fn for _, bc in self._coupled_essential_bcs]
 
         _getext_result = getext(
             self.mesh,
@@ -11206,14 +13361,35 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                 mvar._solver_field_id = self.dm.getNumFields()
                 self.dm.setField(mvar._solver_field_id, fe_h)
 
+            # Coupled volume fields, after the multipliers, each at its own
+            # degree, continuity and number of components. Guarded: no-op for
+            # ordinary Stokes.
+            for coupled in self._coupled_fields:
+                c = coupled.field
+                c_prefix = "private_{}_{}_".format(self.petsc_options_prefix, c._solver_field_name)
+                options.setValue(c_prefix + "petscspace_degree", c.degree)
+                options.setValue(c_prefix + "petscdualspace_lagrange_continuity", c.continuous)
+                options.setValue(c_prefix + "petscdualspace_lagrange_node_endpoints", False)
+                fe_c = PETSc.FE().createDefault(mesh.dim, c.num_components, mesh.isSimplex,
+                                                mesh.qdegree, c_prefix, PETSc.COMM_SELF)
+                fe_c.setName(c._solver_field_name)
+                c._solver_field_id = self.dm.getNumFields()
+                self.dm.setField(c._solver_field_id, fe_c)
+
         self.dm.createDS()
+        # boundary terms on 3-D faces that are not at orientation 0 in their cell (#1188)
+        CHKERRQ(UW_DMPairFaceQuadratureByOrientation((<DM>self.dm).dm))
 
         ## This part is done once on the solver dm ... not required every time we update the functions ...
         ## the values of the natural bcs can be updated
 
         cdef PetscInt ind=1
         cdef PetscInt [::1] comps_view  # for numpy memory view
+        cdef PetscInt [::1] continuity_comps_view
         cdef DM cdm = self.dm
+
+        # natural-bc index -> the boundary entry that carries its continuity-row term
+        self._continuity_row_boundary_ids = {}
 
         for index,bc in enumerate(self.natural_bcs):
 
@@ -11234,7 +13410,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             bc_type = 6
             num_constrained_components = bc.components.shape[0]
             comps_view = bc.components
-            bc = PetscDSAddBoundary_UW(cdm.dm,
+            bc = _add_boundary(cdm,
                                 bc_type,
                                 str(boundary+f"{bc.components}").encode('utf8'),
                                 str("UW_Boundaries").encode('utf8'),
@@ -11244,11 +13420,30 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                                 <void (*)() noexcept>NULL,
                                 NULL,
                                 1,
-                                <const PetscInt *> &ind,
-                                NULL, )
+                                <const PetscInt *> &ind)
 
 
             self.natural_bcs[index] = self.natural_bcs[index]._replace(PETScID=bc, boundary_label_val=value)
+
+            # A Nitsche condition has a term in the continuity rows as well. PETSc
+            # integrates a boundary entry only for the field it is registered
+            # with, so that term needs an entry of its own on the pressure field
+            # (`_block_constraint_bcs` are registered once per field for the
+            # same reason).
+            if getattr(self.natural_bcs[index], "fn_p", None) is not None:
+                continuity_comps = np.array([0], dtype=PETSc.IntType)
+                continuity_comps_view = continuity_comps
+                self._continuity_row_boundary_ids[index] = _add_boundary(cdm,
+                                bc_type,
+                                str(boundary + "_continuity").encode('utf8'),
+                                str("UW_Boundaries").encode('utf8'),
+                                1,  # pressure field: continuity-row term + pu Jacobian
+                                continuity_comps.shape[0],
+                                <const PetscInt *> &continuity_comps_view[0],
+                                <void (*)() noexcept>NULL,
+                                NULL,
+                                1,
+                                <const PetscInt *> &ind)
 
 
         # Lagrange-multiplier constraint boundaries (block-constrained Stokes).
@@ -11268,7 +13463,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
 
             cbc_comps = np.arange(mesh.dim, dtype=PETSc.IntType)
             cbc_comps_view = cbc_comps
-            cbc.petsc_id_u = PetscDSAddBoundary_UW(cdm.dm,
+            cbc.petsc_id_u = _add_boundary(cdm,
                                 6,
                                 str(cbc_boundary + "_constraint_u").encode('utf8'),
                                 str("UW_Boundaries").encode('utf8'),
@@ -11278,12 +13473,11 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                                 <void (*)() noexcept>NULL,
                                 NULL,
                                 1,
-                                <const PetscInt *> &ind,
-                                NULL, )
+                                <const PetscInt *> &ind)
 
             cbc_hcomps = np.array([0], dtype=PETSc.IntType)
             cbc_hcomps_view = cbc_hcomps
-            cbc.petsc_id_h = PetscDSAddBoundary_UW(cdm.dm,
+            cbc.petsc_id_h = _add_boundary(cdm,
                                 6,
                                 str(cbc_boundary + "_constraint_h").encode('utf8'),
                                 str("UW_Boundaries").encode('utf8'),
@@ -11293,8 +13487,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                                 <void (*)() noexcept>NULL,
                                 NULL,
                                 1,
-                                <const PetscInt *> &ind,
-                                NULL, )
+                                <const PetscInt *> &ind)
             cbc.label_val = cbc_value
 
 
@@ -11318,7 +13511,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             fn_index = self.ext_dict.ebc[sympy.Matrix([[bc.fn]]).as_immutable()]
             num_constrained_components = bc.components.shape[0]
             comps_view = bc.components
-            bc = PetscDSAddBoundary_UW(cdm.dm,
+            bc = _add_boundary(cdm,
                                 bc_type,
                                 str(boundary+f"{bc.components}").encode('utf8'),
                                 str(boundary).encode('utf8'),
@@ -11328,10 +13521,18 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                                 <void (*)() noexcept>ext.fns_bcs[fn_index],
                                 NULL,
                                 1,
-                                <const PetscInt *> &ind,
-                                NULL, )
+                                <const PetscInt *> &ind)
 
             self.essential_bcs[index] = self.essential_bcs[index]._replace(PETScID=bc, boundary_label_val=value)
+
+        # Essential conditions on coupled fields, on each field's DM id.
+        # Guarded: no-op for ordinary Stokes.
+        for index, (field, bc) in enumerate(self._coupled_essential_bcs):
+            value = mesh.boundaries[bc.boundary].value
+            petsc_id = _add_essential_boundary(cdm, ext, self.ext_dict, bc,
+                                               field._solver_field_id, value)
+            self._coupled_essential_bcs[index] = (
+                field, bc._replace(PETScID=petsc_id, boundary_label_val=value))
 
 
         # Boundary-only multiplier reduction (block-constrained Stokes) is applied
@@ -11380,10 +13581,10 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
 
         Note (scatter-back): PetscSection constraints remove DOFs from the GLOBAL
         section only; the LOCAL section still allocates them. The multiplier IS is
-        built with ``unconstrained=False`` and (for a scalar ``h``, 1 dof/point)
-        appends the local offset of every h-bearing point regardless of
-        constraint, so the copy back into the full-domain ``h`` MeshVariable is
-        size-correct without change.
+        built with ``unconstrained=False`` and takes every dof of every h-bearing
+        point (two on each edge for a P3 ``h``), constrained or not, so the copy
+        back into the full-domain ``h`` MeshVariable is size-correct without
+        change.
 
         Why this is lossless (and why disabling it is NOT a "more accurate"
         reference). The interior ``h`` rows are the screening block alone,
@@ -11440,8 +13641,11 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                 if Sold.getFieldDof(p, fid_h) > 0 and p not in keep:
                     iset.add(p)
 
-        # Nothing to constrain (e.g. boundary-only multiplier discretisation).
-        if not any(interior_pts.values()):
+        # Nothing to constrain on any rank (e.g. boundary-only multiplier
+        # discretisation). COLLECTIVE, and reached on every rank: the global
+        # section is rebuilt below, so a rank with nothing of its own to
+        # constrain (one without cells, say) goes through it with its peers.
+        if not uw.mpi.comm.allreduce(int(any(interior_pts.values())), op=uw.MPI.MAX):
             return
 
         # 2. Build a new local section mirroring the old (chart, fields, dofs and
@@ -11477,6 +13681,10 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                 addl_total += add_here
             Snew.setConstraintDof(p, Sold.getConstraintDof(p) + addl_total)
 
+        # The field symmetries orient multi-dof edges and faces in reversed
+        # cells; without them a P3 velocity was read in the wrong order next
+        # to every such edge, and the constrained solve came out 26% low.
+        copy_section_symmetries(Sold, Snew)
         Snew.setUp()
 
         # 2b. Constraint INDICES — must follow setUp(). Rebuild the point-local
@@ -11542,7 +13750,17 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             PetscDSSetJacobianPreconditioner(ds.ds, 1, 0, ext.fns_jacobian[i_jac[self._pu_G0]], ext.fns_jacobian[i_jac[self._pu_G1]], ext.fns_jacobian[i_jac[self._pu_G2]], ext.fns_jacobian[i_jac[self._pu_G3]])
         else:
             PetscDSSetJacobianPreconditioner(ds.ds, 1, 0, ext.fns_jacobian[i_jac[self._pu_G0]], ext.fns_jacobian[i_jac[self._pu_G1]],                                 NULL,                                 NULL)
-        PetscDSSetJacobianPreconditioner(ds.ds, 1, 1, ext.fns_jacobian[i_jac[self._pp_G0]],                                 NULL,                                 NULL,                                 NULL)
+        PetscDSSetJacobianPreconditioner(ds.ds, 1, 1, ext.fns_jacobian[i_jac[self._pp_P_G0]],                                 NULL,                                 NULL,                                 NULL)
+        if self._pp_J_G0 is not None:
+            # a constraint that depends on the pressure: its (1,1) tangent. The
+            # gradient term is g1 (value test, gradient trial); in the adjoint's
+            # transposed operator it is g2, the same scalar block's other slot.
+            if self._pp_J_G1 is None:
+                PetscDSSetJacobian(      ds.ds, 1, 1, ext.fns_jacobian[i_jac[self._pp_J_G0]],                                 NULL,                                 NULL,                                 NULL)
+            elif getattr(self, "_adjoint_kernels", False):
+                PetscDSSetJacobian(      ds.ds, 1, 1, ext.fns_jacobian[i_jac[self._pp_J_G0]],                                 NULL, ext.fns_jacobian[i_jac[self._pp_J_G1]],           NULL)
+            else:
+                PetscDSSetJacobian(      ds.ds, 1, 1, ext.fns_jacobian[i_jac[self._pp_J_G0]], ext.fns_jacobian[i_jac[self._pp_J_G1]],           NULL,                                 NULL)
 
         # Lagrange-multiplier rows (block-constrained Stokes). Guarded: no-op
         # for ordinary Stokes. Register the interior screening residual and the
@@ -11609,12 +13827,36 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             PetscDSSetJacobian(              ds.ds, fid, fid, ext.fns_jacobian[i_jac[self._hh_G0[k]]], NULL, NULL, NULL)
             PetscDSSetJacobianPreconditioner(ds.ds, fid, fid, ext.fns_jacobian[i_jac[hh_pc]], NULL, NULL, NULL)
 
+        # Coupled volume fields: residual on each field, and every Jacobian
+        # block touching one, as operator and preconditioner alike. Guarded:
+        # no-op for ordinary Stokes.
+        if self._coupled_fields:
+            field_ids = {"u": 0, "p": 1}
+            for k, coupled in enumerate(self._coupled_fields):
+                field_ids[k] = coupled.field._solver_field_id
+                c_F0, c_F1 = self._coupled_residuals[k]
+                PetscDSSetResidual(ds.ds, field_ids[k],
+                                   _residual_fn(ext, i_res, c_F0), _residual_fn(ext, i_res, c_F1))
+            for (row, column), block in self._coupled_jacobians.items():
+                if all(G is None for G in block):
+                    continue
+                PetscDSSetJacobian(ds.ds, field_ids[row], field_ids[column],
+                                   _jacobian_fn(ext, i_jac, block[0]), _jacobian_fn(ext, i_jac, block[1]),
+                                   _jacobian_fn(ext, i_jac, block[2]), _jacobian_fn(ext, i_jac, block[3]))
+                PetscDSSetJacobianPreconditioner(ds.ds, field_ids[row], field_ids[column],
+                                   _jacobian_fn(ext, i_jac, block[0]), _jacobian_fn(ext, i_jac, block[1]),
+                                   _jacobian_fn(ext, i_jac, block[2]), _jacobian_fn(ext, i_jac, block[3]))
+
         cdef DMLabel c_label
 
-        for bc in self.natural_bcs:
+        for index, bc in enumerate(self.natural_bcs):
 
             boundary = bc.boundary
             boundary_id = bc.PETScID
+            # the entry on the pressure field, where the condition has one:
+            # PETSc integrates the continuity-row residual and the pu block
+            # from that entry only
+            continuity_boundary_id = self._continuity_row_boundary_ids.get(index, boundary_id)
 
             value = self.mesh.boundaries[bc.boundary].value
             bc_label = self.dm.getLabel("UW_Boundaries")
@@ -11633,115 +13875,115 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
 
                 # Velocity boundary residual: f0 (value) + f1 (gradient, if present)
                 if _has_f1:
-                    UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0,
                                     ext.fns_bd_residual[i_bd_res[bc.fns["u_f0"]]],
                                     ext.fns_bd_residual[i_bd_res[bc.fns["u_F1"]]],
-                                    )
+                                    ))
                 else:
-                    UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0,
                                     ext.fns_bd_residual[i_bd_res[bc.fns["u_f0"]]],
                                     NULL,
-                                    )
+                                    ))
 
-                # Pressure boundary residual (Nitsche: f0_p = u.n - g)
+                # Pressure boundary residual (Nitsche: f0_p = g - u.n)
                 if "p_f0" in bc.fns:
-                    UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, continuity_boundary_id,
                                     1, 0,
                                     ext.fns_bd_residual[i_bd_res[bc.fns["p_f0"]]],
-                                    NULL)
+                                    NULL))
                 else:
-                    UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id, 1, 0, NULL, NULL)
+                    CHKERRQ(UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id, 1, 0, NULL, NULL))
 
                 # Velocity-velocity boundary Jacobian: g0, g1 always; g2, g3 if f1_bd present
                 if _has_f1:
-                    UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G2"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G3"]]],
-                                    )
+                                    ))
                 else:
-                    UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
                                     NULL, NULL,
-                                    )
+                                    ))
 
                 # Velocity-pressure boundary Jacobian
                 if _has_f1:
-                    UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 1, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G1"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G2"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G3"]]],
-                                    )
+                                    ))
                 else:
-                    UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 1, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G1"]]],
-                                    NULL, NULL)
+                                    NULL, NULL))
 
                 # Pressure-velocity boundary Jacobian (pu block)
-                UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, continuity_boundary_id,
                                 1, 0, 0,
                                 ext.fns_bd_jacobian[i_bd_jac[bc.fns["pu_G0"]]],
                                 ext.fns_bd_jacobian[i_bd_jac[bc.fns["pu_G1"]]],
-                                NULL, NULL)
+                                NULL, NULL))
 
                 # Pressure-pressure boundary Jacobian (pp block)
-                UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                 1, 1, 0,
                                 ext.fns_bd_jacobian[i_bd_jac[bc.fns["pp_G0"]]],
-                                NULL, NULL, NULL)
+                                NULL, NULL, NULL))
 
                 # Preconditioner: mirror the Jacobian structure
                 if _has_f1:
-                    UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G2"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G3"]]],
-                                    )
+                                    ))
                 else:
-                    UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
                                     NULL, NULL,
-                                    )
+                                    ))
 
                 if _has_f1:
-                    UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 1, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G1"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G2"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G3"]]],
-                                    )
+                                    ))
                 else:
-                    UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 1, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G1"]]],
-                                    NULL, NULL)
+                                    NULL, NULL))
 
-                UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                CHKERRQ(UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, continuity_boundary_id,
                                 1, 0, 0,
                                 ext.fns_bd_jacobian[i_bd_jac[bc.fns["pu_G0"]]],
                                 ext.fns_bd_jacobian[i_bd_jac[bc.fns["pu_G1"]]],
-                                NULL, NULL)
+                                NULL, NULL))
 
-                UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                CHKERRQ(UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                 1, 1, 0,
                                 ext.fns_bd_jacobian[i_bd_jac[bc.fns["pp_G0"]]],
-                                NULL, NULL, NULL)
+                                NULL, NULL, NULL))
 
         # Lagrange-multiplier boundary coupling DS registration (block-constrained
         # Stokes). Attaches the field-0 traction, field-h constraint, and the
@@ -11759,44 +14001,44 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
 
                 # --- field-0 entry: u-row residual + uu (AL) + uh Jacobians ---
                 # traction + AL penalty residual  fn_f = h n + r(n·u−g) n
-                UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, bid_u,
+                CHKERRQ(UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, bid_u,
                                 0, 0,
                                 ext.fns_bd_residual[i_bd_res[cbc.fns["u_f0"]]],
-                                NULL)
+                                NULL))
                 # uu (0, 0):  ∂fn_f/∂u = r·(n⊗n)  — augmented-Lagrangian stiffness
-                UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, bid_u,
+                CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, bid_u,
                                 0, 0, 0,
                                 ext.fns_bd_jacobian[i_bd_jac[cbc.fns["uu_G0"]]],
-                                NULL, NULL, NULL)
-                UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, bid_u,
+                                NULL, NULL, NULL))
+                CHKERRQ(UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, bid_u,
                                 0, 0, 0,
                                 ext.fns_bd_jacobian[i_bd_jac[cbc.fns["uu_G0"]]],
-                                NULL, NULL, NULL)
+                                NULL, NULL, NULL))
                 # uh (0, h):  ∂fn_f/∂h = n
-                UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, bid_u,
+                CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, bid_u,
                                 0, fid_h, 0,
                                 ext.fns_bd_jacobian[i_bd_jac[cbc.fns["uh_G0"]]],
-                                NULL, NULL, NULL)
-                UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, bid_u,
+                                NULL, NULL, NULL))
+                CHKERRQ(UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, bid_u,
                                 0, fid_h, 0,
                                 ext.fns_bd_jacobian[i_bd_jac[cbc.fns["uh_G0"]]],
-                                NULL, NULL, NULL)
+                                NULL, NULL, NULL))
 
                 # --- field-h entry: h-row constraint + hu Jacobian ---
                 # constraint residual  fn_h = n·u − g
-                UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, bid_h,
+                CHKERRQ(UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, bid_h,
                                 fid_h, 0,
                                 ext.fns_bd_residual[i_bd_res[cbc.fns["h_f0"]]],
-                                NULL)
+                                NULL))
                 # hu (h, 0):  ∂fn_h/∂u = n
-                UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, bid_h,
+                CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, bid_h,
                                 fid_h, 0, 0,
                                 ext.fns_bd_jacobian[i_bd_jac[cbc.fns["hu_G0"]]],
-                                NULL, NULL, NULL)
-                UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, bid_h,
+                                NULL, NULL, NULL))
+                CHKERRQ(UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, bid_h,
                                 fid_h, 0, 0,
                                 ext.fns_bd_jacobian[i_bd_jac[cbc.fns["hu_G0"]]],
-                                NULL, NULL, NULL)
+                                NULL, NULL, NULL))
 
         if verbose:
             print(f"Weak form (DS)", flush=True)
@@ -11804,8 +14046,10 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             print(f"=============", flush=True)
 
             print(f"Weak form(s) (Natural Boundaries)", flush=True)
-            for boundary in self.natural_bcs:
+            for index, boundary in enumerate(self.natural_bcs):
                 UW_PetscDSViewBdWF(ds.ds, boundary.PETScID)
+                if index in self._continuity_row_boundary_ids:
+                    UW_PetscDSViewBdWF(ds.ds, self._continuity_row_boundary_ids[index])
 
 
         # self.dm.setUp()
@@ -11831,11 +14075,14 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             # decomposition so they see the shrunken [p,h] global block.
             self._constrain_interior_multipliers_in_section()
 
-            # Block-constrained: group [pressure, multipliers] into a single
-            # Schur factor by DM FIELD INDEX, so the velocity block keeps its DM
-            # hierarchy for geometric MG/FMG. Must precede setFromOptions.
-            if self._block_constraint_bcs:
+            # Block-constrained or coupled: group [velocity, coupled fields] and
+            # [pressure, multipliers] into the two Schur factors by DM FIELD
+            # INDEX, so the velocity block keeps its DM hierarchy for geometric
+            # MG/FMG. Must precede setFromOptions.
+            if self._block_constraint_bcs or self._coupled_fields:
                 self._setup_block_fieldsplit_options()
+            else:
+                self._clear_block_fieldsplit_options()
 
             self._withdraw_block_size_if_not_node_blocked(
                 "velocity", prefix="fieldsplit_velocity_")
@@ -11845,7 +14092,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             self.snes.setOptionsPrefix(self.petsc_options_prefix)
             self.snes.setFromOptions()
 
-            UW_DMPlexSetSNESLocalFEM(cdm.dm, PETSC_FALSE, NULL)
+            CHKERRQ( UW_DMPlexSetSNESLocalFEM(cdm.dm, PETSC_FALSE, NULL) )
 
             # Setup subdms here too.
             # These will be used to copy back/forth SNES solutions
@@ -11858,73 +14105,40 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
 
             self._attach_stokes_nullspace()
 
-        # Apply region DS if active_region was set
-        if hasattr(self, '_inactive_region_label') and self._inactive_region_label is not None:
-            self._setup_region_ds()
-
         self.is_setup = True
         self._form_facts = None     # forms (re)built: cached symbolic facts are stale
         self.constitutive_model._solver_is_setup = True
 
     def set_active_region(self, region_label_name, region_label_value):
-        """Configure the solver to assemble only on cells in the given region.
+        """Not available: solve on a region with ``mesh.extract_region`` instead.
 
-        Cells NOT in the specified region get a trivial DS (no volume
-        contributions) and their DOFs should be pinned via Dirichlet BCs.
+        This configured a region discrete system (``DMSetRegionDS``) so that
+        only one region's cells were assembled. It did not work (#1154):
+        - the first residual evaluation segfaulted inside PETSc, while
+          inserting the essential boundary values (``ISGetIndices`` in
+          ``DMProjectLocal_Generic_Plex``);
+        - the region value was never used, and PETSc takes a labelled system's
+          cells from the label's stratum at value 1, which a region label does
+          not carry;
+        - with no label, the default system would still be assembled on the
+          cells meant to be inactive.
+
+        The design record (docs/developer/design/submesh-solver-architecture.md,
+        2026-04-05) took ``mesh.extract_region`` as the route instead. Raised
+        on every rank alike, from the call's arguments alone.
 
         Parameters
         ----------
         region_label_name : str
-            DM label name for the INACTIVE region (e.g., "Outer").
+            DM label name of the region.
         region_label_value : int
-            Label stratum value for the inactive region (e.g., 102).
+            Label value of the region.
         """
-        self._inactive_region_label = region_label_name
-        self._inactive_region_value = region_label_value
-        self.is_setup = False
-
-    def _setup_region_ds(self):
-        """Register a trivial DS for the inactive region.
-
-        After _setup_solver populates the default DS with Stokes weak forms,
-        this creates an empty DS for cells in the inactive region. PETSc's
-        DMGetCellDS dispatches per-cell: inactive cells get the empty DS
-        (zero volume contributions), active cells get the default DS.
-        """
-        cdef DM c_dm = self.dm
-        cdef DS ds_default = self.dm.getDS()
-        cdef DMLabel c_label
-
-        # Get the inactive region label
-        label_name = self._inactive_region_label
-        bc_label = self.dm.getLabel(label_name)
-        if bc_label is None:
-            raise ValueError(f"DM label '{label_name}' not found")
-        c_label = bc_label
-
-        # Create a new DS with the same fields but no weak forms
-        cdef DS air_ds = PETSc.DS().create(comm=self.dm.comm)
-
-        # Copy field discretisations from the DM's fields
-        cdef PetscInt nfields
-        nfields = self.dm.getNumFields()
-
-        for f in range(nfields):
-            fe, _ = self.dm.getField(f)
-            air_ds.setDiscretisation(f, fe)
-
-        # Set coordinate dimension to match the default DS
-        CHKERRQ( PetscDSSetCoordinateDimension(air_ds.ds, self.mesh.dim) )
-
-        # Register the empty DS for the inactive region
-        CHKERRQ( DMSetRegionDS(c_dm.dm, c_label.dmlabel, NULL, air_ds.ds, NULL) )
-
-        # Copy to coarse levels too
-        for coarse_dm in self.dm_hierarchy:
-            self.dm.copyDS(coarse_dm)
-
-        if uw.mpi.rank == 0 and self.verbose:
-            print(f"Region DS: inactive region '{label_name}' gets trivial DS", flush=True)
+        raise NotImplementedError(
+            f"set_active_region({region_label_name!r}, {region_label_value}): region "
+            "discrete systems are not supported (the solve segfaulted inside PETSc, "
+            "and the region value was never applied: #1154). Solve on the region's "
+            "own mesh instead: sub = mesh.extract_region(...), with a solver on sub.")
 
     def compute_volume_residual_fields(
         self,
@@ -12023,48 +14237,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                 finally:
                     cell_is.destroy()
 
-            local_section = self.dm.getLocalSection()
-            pStart, pEnd = local_section.getChart()
-            out = {}
-
-            for name, var in self.fields.items():
-                field_id = getattr(var, "_solver_field_id", None)
-                if field_id is None:
-                    field_id = getattr(var, "field_id", None)
-                if field_id is None:
-                    continue
-
-                is_field = None
-                created_is_field = False
-                if name == "velocity" and getattr(self, "_velocity_is", None) is not None:
-                    is_field = self._velocity_is
-                elif name == "pressure" and getattr(self, "_pressure_is", None) is not None:
-                    is_field = self._pressure_is
-                elif getattr(self, "_multiplier_is", None) is not None and name in self._multiplier_is:
-                    is_field = self._multiplier_is[name]
-                else:
-                    indices = []
-                    for point in range(pStart, pEnd):
-                        dof = local_section.getFieldDof(point, field_id)
-                        if dof > 0:
-                            offset = local_section.getFieldOffset(point, field_id)
-                            for i in range(dof):
-                                indices.append(offset + i)
-
-                    is_field = PETSc.IS().createGeneral(indices, comm=PETSc.COMM_SELF)
-                    created_is_field = True
-
-                try:
-                    subvec = flocal.getSubVector(is_field)
-                    try:
-                        out[name] = np.array(subvec.array, copy=True)
-                    finally:
-                        flocal.restoreSubVector(is_field, subvec)
-                finally:
-                    if created_is_field:
-                        is_field.destroy()
-
-            return out
+            return self._local_vector_by_field(flocal)
         finally:
             self.dm.restoreLocalVec(flocal)
             self.dm.restoreLocalVec(xlocal)
@@ -12075,11 +14248,12 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
 
         This is a low-level diagnostic hook for weak-boundary-condition
         debugging. It assembles PETSc's boundary residual terms registered on
-        ``boundary`` through ``DMPlexComputeBdResidualSingle``. For Nitsche
-        free slip, this includes the full registered weak boundary residual,
-        not only the scalar penalty term. The returned arrays are local to each
-        rank and have the same flat layout as the corresponding MeshVariable
-        PETSc vector.
+        ``boundary`` through ``DMPlexComputeBdResidualSingle``, for the rows
+        of one field. For a Nitsche condition ``residual_field_id=0`` gives
+        every momentum-row term, not only the scalar penalty term, and
+        ``residual_field_id=1`` gives the continuity-row term. The returned
+        arrays are local to each rank and have the same flat layout as the
+        corresponding MeshVariable PETSc vector.
         """
         cdef DM _time_dm_boundary_residual
         cdef DM dm
@@ -12094,9 +14268,15 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         self._build(verbose, False, None)
 
         boundary_bc = None
-        for bc in self.natural_bcs:
-            if bc.boundary == boundary and bc.f_id == residual_field_id:
-                boundary_bc = bc
+        weak_form_id = None
+        for index, bc in enumerate(self.natural_bcs):
+            if bc.boundary != boundary:
+                continue
+            if bc.f_id == residual_field_id:
+                boundary_bc, weak_form_id = bc, bc.PETScID
+                break
+            if residual_field_id == 1 and index in self._continuity_row_boundary_ids:
+                boundary_bc, weak_form_id = bc, self._continuity_row_boundary_ids[index]
                 break
         if boundary_bc is None:
             raise ValueError(
@@ -12142,7 +14322,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                                                residual_time, NULL, NULL, NULL))
             CHKERRQ(DMGetDS(dm.dm, &ds))
             CHKERRQ(UW_PetscDSGetBoundaryWeakForm(
-                ds, <PetscInt>boundary_bc.PETScID, &wf,
+                ds, <PetscInt>weak_form_id, &wf,
             ))
 
             c_label = self.dm.getLabel("UW_Boundaries")
@@ -12154,48 +14334,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                 dm.dm, wf, key, xvec.vec, NULL, 0.0, fvec.vec,
             ))
 
-            local_section = self.dm.getLocalSection()
-            pStart, pEnd = local_section.getChart()
-            out = {}
-
-            for name, var in self.fields.items():
-                field_id = getattr(var, "_solver_field_id", None)
-                if field_id is None:
-                    field_id = getattr(var, "field_id", None)
-                if field_id is None:
-                    continue
-
-                is_field = None
-                created_is_field = False
-                if name == "velocity" and getattr(self, "_velocity_is", None) is not None:
-                    is_field = self._velocity_is
-                elif name == "pressure" and getattr(self, "_pressure_is", None) is not None:
-                    is_field = self._pressure_is
-                elif getattr(self, "_multiplier_is", None) is not None and name in self._multiplier_is:
-                    is_field = self._multiplier_is[name]
-                else:
-                    indices = []
-                    for point in range(pStart, pEnd):
-                        dof = local_section.getFieldDof(point, field_id)
-                        if dof > 0:
-                            offset = local_section.getFieldOffset(point, field_id)
-                            for i in range(dof):
-                                indices.append(offset + i)
-
-                    is_field = PETSc.IS().createGeneral(indices, comm=PETSc.COMM_SELF)
-                    created_is_field = True
-
-                try:
-                    subvec = flocal.getSubVector(is_field)
-                    try:
-                        out[name] = np.array(subvec.array, copy=True)
-                    finally:
-                        flocal.restoreSubVector(is_field, subvec)
-                finally:
-                    if created_is_field:
-                        is_field.destroy()
-
-            return out
+            return self._local_vector_by_field(flocal)
         finally:
             self.dm.restoreLocalVec(flocal)
             self.dm.restoreLocalVec(xlocal)
@@ -12232,6 +14371,10 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             why = (why + ". The forward solve used the Picard tangent, so the "
                    "consistent tangent is assembled for the adjoint (a rebuild "
                    "of the Jacobian kernel)")
+        if getattr(self, "_block_constraint_bcs", None):
+            why = (why + ". A parameter in an add_constraint_bc datum is refused by "
+                   "sensitivity: its part needs the constraint multiplier's adjoint, "
+                   "which is not computed yet (#1161)")
         rotated = list(getattr(self, "_rotated_freeslip_bcs", None) or [])
         if rotated:
             why = (why + f". {len(rotated)} rotated free-slip constraint(s): the "
@@ -12282,6 +14425,11 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             raise RuntimeError(
                 "adjoint_solve: no forward solve to take the adjoint of. Call "
                 "solve() first; the adjoint is taken about the state it ended in.")
+        self._refuse_adjoint_of_unconverged_solve()
+        if target is not None:
+            u_adj, p_adj = target
+            self._check_adjoint_target(u_adj, self.u, "velocity")
+            self._check_adjoint_target(p_adj, self.p, "pressure")
 
         import numpy as np
 
@@ -12297,7 +14445,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             # the tangent below is assembled at the forward state: the install
             # assembles at a zero vector to reach the fieldsplit, and after the
             # state's assembly it left the adjoint solving with the tangent at
-            # u = 0 (hyperion's review: a power-law adjoint 73 % off in the
+            # u = 0 (a review: a power-law adjoint 73 % off in the
             # velocity, reported converged). The rotated route builds its own.
             from underworld3.utilities.custom_mg import auto_inject_custom_mg
             auto_inject_custom_mg(self, field_id=0)
@@ -12359,10 +14507,13 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                 # J IS K^T: assembled from the transposed kernels. Solve forwards.
                 ksp = self.snes.getKSP()
                 ksp.setOperators(J, P)
-                ksp.solve(b, x)
+                with self._adjoint_linear_tolerance(ksp):
+                    ksp.solve(b, x)
                 reason = int(ksp.getConvergedReason())
             else:
-                reason = _solve_transposed(self.snes.getKSP(), J, P, b, x)
+                ksp = self.snes.getKSP()
+                with self._adjoint_linear_tolerance(ksp):
+                    reason = _solve_transposed(ksp, J, P, b, x)
         finally:
             # Teardown belongs in `finally`: the rotated path refuses by design —
             # a released rotation, a changed boundary set — and a refusal that
@@ -12451,6 +14602,25 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         self.dm.restoreGlobalVec(gvec)
         return out
 
+    def _local_vector_by_field(self, lvec):
+        """Copies of a solver-DM local vector's entries, one array for each of ``self.fields``.
+
+        The cached index sets split the vector by the solver's field numbers
+        (velocity 0, pressure 1, then the multipliers). A variable's position
+        among the mesh's variables is another number.
+        """
+        self._ensure_local_field_index_sets(lvec, self.dm.getLocalSection())
+        field_is = {"velocity": self._velocity_is, "pressure": self._pressure_is,
+                    **self._multiplier_is}
+        out = {}
+        for name in self.fields:
+            subvec = lvec.getSubVector(field_is[name])
+            try:
+                out[name] = np.array(subvec.array, copy=True)
+            finally:
+                lvec.restoreSubVector(field_is[name], subvec)
+        return out
+
     def _ensure_local_field_index_sets(self, clvec, local_section):
         """Build (once) and cache the LOCAL index sets that decompose a parent-DM
         local vector into the per-field MeshVariable storage: velocity, pressure
@@ -12467,7 +14637,15 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         # Function to get index set for a field
         def get_local_field_is(section, field, unconstrained=False):
             """
-            This function returns the index set of unconstrained points if True, or all points if False.
+            The local indices of ``field``'s unknowns: all of them, or with
+            ``unconstrained`` only those not constrained.
+
+            Every unknown of each point is taken. The test used to read the
+            PRESSURE's continuity whatever field it was asked for, and to take
+            one index per point: right only for a field with one unknown per
+            point. A discontinuous pressure then sent the multipliers through
+            the unconstrained branch, which leaves out their pinned interior
+            unknowns, and the velocity's complement grew by them (#1167).
             """
             pStart, pEnd = section.getChart()
             indices = []
@@ -12475,8 +14653,8 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                 dof = section.getFieldDof(p, field)
                 if dof > 0:
                     offset = section.getFieldOffset(p, field)
-                    if not unconstrained and self.Unknowns.p.continuous:
-                        indices.append(offset)
+                    if not unconstrained:
+                        indices.extend(range(offset, offset + dof))
                     else:
                         cind = section.getFieldConstraintIndices(p, field)
                         constrained = set(cind) if cind is not None else set()
@@ -12506,6 +14684,15 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             mis = get_local_field_is(local_section, mvar._solver_field_id, unconstrained=False)
             self._multiplier_is[mvar._solver_field_name] = mis
             multiplier_indices |= set(mis.getIndices())
+
+        # Coupled volume fields share the extra-field dict: the same copy-back
+        # and the same exclusion from the velocity complement. Guarded: no-op
+        # for ordinary Stokes.
+        for coupled in self._coupled_fields:
+            c = coupled.field
+            cis = get_local_field_is(local_section, c._solver_field_id)
+            self._multiplier_is[c._solver_field_name] = cis
+            multiplier_indices |= set(cis.getIndices())
 
         # Get indices for velocity (complement of pressure and multipliers)
         size = clvec.getLocalSize()
@@ -12632,10 +14819,14 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         _force_setup : bool, default=False
             Force rebuild of the solver even if already set up.
         time : float or Quantity, optional
-            Physical time for this solve. Passed as ``petsc_t`` to all
-            pointwise residual and Jacobian functions. Expressions using
-            ``mesh.t`` will evaluate at this time. Non-dimensionalised
-            automatically when scaling is active. Default: None (petsc_t=0).
+            Physical time for this solve, set as PETSc's time (``petsc_t``) on
+            the solver's DM. Non-dimensionalised automatically when scaling
+            is active. Default: None (petsc_t=0).
+
+            Expressions written with ``mesh.t`` do not follow this value.
+            ``mesh.t`` carries the model clock
+            (``uw.get_default_model().tracker.time``), in source terms and
+            in essential (Dirichlet) conditions alike (#410). Set the clock.
         divergence_retries : int, default=0
             If the final SNES solve reports DIVERGED, re-call it with warm
             start up to this many times. A single retry rescues most VEP
@@ -12722,6 +14913,13 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         # before any setup reads either list, so an unsupported pair costs
         # nothing before it is refused.
         self._reject_mixed_constraint_mechanisms("solve")
+        # a split fault this solver neither ties nor constrains is an open
+        # crack: said, not refused (#1099)
+        from underworld3.utilities.fault_contact import (
+            refuse_essential_conditions_on_law_faults, warn_unpaired_split_faults)
+        # a law and an essential condition on one fault: refused (#940)
+        refuse_essential_conditions_on_law_faults(self)
+        warn_unpaired_split_faults(self)
 
         _check_homotopy_value(homotopy)
         if homotopy:
@@ -12736,6 +14934,12 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                 return rate_strengthening_continuation(self, **options)
             return self._solve_yield_homotopy(homotopy_options, verbose=verbose)
 
+        if getattr(self, "_rebuild_after_pc_failure", False):
+            # The last solve's preconditioner failed and keeps its failed state;
+            # without a fresh setup this solve fails the same way at iteration 0,
+            # however healthy the operator now is (#1059).
+            self._rebuild_after_pc_failure = False
+            _force_setup = True
         if _force_setup:
             self.is_setup = False
         elif not self.constitutive_model._solver_is_setup:
@@ -12750,14 +14954,15 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
 
         # ---- Picard warm-up policy (#791) — decided BEFORE _build, because under the
         # consistent tangent a Picard step needs the frozen operator compiled in.
-        # Rotated free-slip and fault contact run their own loop (utilities/rotated_bc.py)
-        # with their own picard semantics: no automatic step there.
-        self._plan_picard_warmup(
-            picard, zero_init_guess,
-            own_loop=bool(getattr(self, "_rotated_freeslip_bcs", None)
-                          or getattr(self, "_fault_contact_faults", None)),
-            staged_loop=bool(getattr(self, "_rotated_freeslip_bcs", None)))
-        picard = max(int(picard or 0), 0)    # picard < 0 = "no warm-up" from here on
+        # Rotated free-slip and fault contact run their own loop (utilities/rotated_bc.py),
+        # which stages the planned steps itself (the cold start's automatic one too).
+        own_loop = bool(getattr(self, "_rotated_freeslip_bcs", None)
+                        or getattr(self, "_fault_contact_faults", None))
+        self._plan_picard_warmup(picard, zero_init_guess,
+                                 own_loop=own_loop, staged_loop=own_loop,
+                                 own_loop_cold_step=True)
+        picard = (self._own_loop_picard if own_loop
+                  else max(int(picard or 0), 0))  # picard < 0 = "no warm-up" from here on
 
         self._build(verbose, debug, debug_name)
         if self._picard_blend and self.consistent_jacobian is True:
@@ -12921,6 +15126,15 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         self._warn_on_divergence()
 
         self._record_convergence_status()
+
+        # a failure that leaves u = 0 looking like a solution is refused, on
+        # every rank (#1059)
+        self._refuse_unfactorable_pressure_preconditioner()
+
+        # last: under -W error they raise on rank 0 only, after every rank has
+        # recorded the solve
+        self._warn_on_diverged_solve()
+        self._warn_on_capped_sub_solves()
 
         return
 

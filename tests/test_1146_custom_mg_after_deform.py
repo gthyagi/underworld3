@@ -13,10 +13,8 @@ The live check that decides a re-install now also requires the finest interpolat
 be the one the install set. The level count alone passed a PC reset in place, which
 keeps the levels and drops the transfers, and that solve stopped with PETSc error 63.
 
-What the re-solve does not get back is the FAC patch: the coarse levels given to
-``set_custom_fmg`` do not move with the fine mesh, so after a deform no fine node
-coincides with its coarse node, every row reads as patch, and the cover gate declines
-it. That is filed separately.
+What the re-solve does not get back is the FAC patch: a deform kills it, and says so
+(#1017, test_1149).
 """
 import numpy as np
 import pytest
@@ -25,7 +23,10 @@ import sympy
 import underworld3 as uw
 from underworld3.utilities import custom_mg
 
-pytestmark = [pytest.mark.level_2, pytest.mark.tier_b]
+# the fault is left a traction-free crack on purpose: the test is about the
+# custom multigrid, and a law would change its baselines
+pytestmark = [pytest.mark.level_2, pytest.mark.tier_b,
+              pytest.mark.filterwarnings("ignore:split fault")]
 
 
 def _fault_box():
@@ -98,7 +99,7 @@ def test_the_hierarchy_is_installed_once_and_again_after_a_deform(build, monkeyp
 
 def test_a_user_smoother_key_survives_an_install():
     # The FAC keys of a level without a patch are dropped; a smoother the user chose
-    # for that level is not (hyperion's review, M1: jacobi on level 1 became SOR).
+    # for that level is not (jacobi on level 1 became SOR).
     s, _mesh, managed_pc = _poisson()
     s.petsc_options["mg_levels_1_pc_type"] = "jacobi"
     s.solve()

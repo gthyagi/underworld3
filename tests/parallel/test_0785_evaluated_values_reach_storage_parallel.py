@@ -19,6 +19,7 @@ parallel route only from np 2.
     python scripts/mpi_supervisor.py --silence 300 -- mpirun -n 3 python -m pytest --with-mpi tests/parallel/test_0785_evaluated_values_reach_storage_parallel.py
 """
 import numpy as np
+import numpy
 import pytest
 import sympy
 from mpi4py import MPI
@@ -149,17 +150,15 @@ def test_deform_keeps_every_tensor_shape_in_its_components():
 
 
 def test_deform_with_units_keeps_a_constant_field(reference_scales):
-    """Pins development's number, not a correct deform: a constant T of raw 0.5 K
-    reads raw 0.5 after this call, as on development. With the transferred values
-    reduced by the temperature scale it came out at 0.0005 (review round 3, H1).
+    """A constant T of raw 0.5 K reads raw 0.5 after a deform in a units model, with
+    no limiter. With the transferred values reduced by the temperature scale it came
+    out at 0.0005 (review round 3).
 
-    The deform itself is wrong, by two filed defects that cancel here. The target is
-    0.99 of ``mesh.X.coords`` in metres, written as raw coordinates, so the DM
-    coordinates go to 9.9e11 (#979) and every new node lies outside the old mesh.
-    The extrapolated 500 K is then clipped onto the non-dimensional bounds of its
-    neighbours, [0.5, 0.5], by the default ``REMESH_MONOTONE="clamp"`` (#989). With
-    the clamp off this test fails. It is here to catch a change in that number, and
-    fixing #979 or #989 is expected to change it.
+    The target is 0.99 of ``mesh.X.coords`` with its units, so the move stays in the
+    model frame (#979, fixed in #1003) and every new node lies inside the old mesh.
+    Before #1003 this case passed a plain metre-sized array, which the remap only
+    survived through the clamp (#989). That call is now refused, and the second half
+    of this test pins the refusal.
     """
     mesh = uw.meshing.UnstructuredSimplexBox(
         minCoords=(uw.quantity(0, "km"), uw.quantity(0, "km")),
@@ -168,12 +167,17 @@ def test_deform_with_units_keeps_a_constant_field(reference_scales):
     temperature = uw.discretisation.MeshVariable("T_c", mesh, 1, degree=1, units="K")
     temperature.data[:, 0] = 0.5
 
-    mesh.deform(0.99 * np.asarray(mesh.X.coords))
+    mesh.deform(0.99 * mesh.X.coords)
 
     data = np.asarray(temperature.data)
     lowest = uw.mpi.comm.allreduce(float(data.min(initial=np.inf)), op=MPI.MIN)
     highest = uw.mpi.comm.allreduce(float(data.max(initial=-np.inf)), op=MPI.MAX)
     assert np.isclose(lowest, 0.5, rtol=1e-12) and np.isclose(highest, 0.5, rtol=1e-12), (lowest, highest)
+
+    # A plain array is ambiguous in a units model, metres or model units, and is
+    # refused whatever its values (#1081).
+    with pytest.raises(ValueError, match="ambiguous"):
+        mesh.deform(0.99 * np.asarray(mesh.X.coords))
 
 
 def test_the_refinement_transfers_keep_a_square_matrix_in_its_components():
@@ -209,9 +213,13 @@ def _units_refinement_pair(tag, parent_units="K", child_units="K", shape=1,
     base = uw.meshing.UnstructuredSimplexBox(
         minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), cellSize=0.25, regular=True, qdegree=3,
         refinement=1)
+    # adapt reads a metric M = 1/h^2: 400 asks for h = 0.05, finer than the base,
+    # so the child is a real refinement (0.1, an h of 3.2, refined nothing).
     size_field = uw.discretisation.MeshVariable(f"h_{tag}", base, 1, degree=1)
-    size_field.array[:, 0, 0] = 0.1
+    size_field.array[:, 0, 0] = 400.0
     child = base.adapt(size_field, max_levels=1, engine="sbr")
+    cells = lambda m: uw.mpi.comm.allreduce(int(numpy.subtract(*m.dm.getHeightStratum(0)[::-1])))
+    assert cells(child) > cells(base), (cells(base), cells(child))
 
     def units(u):
         return {"units": u} if u else {}
@@ -224,71 +232,49 @@ def _units_refinement_pair(tag, parent_units="K", child_units="K", shape=1,
 
 
 @pytest.mark.mpi(min_size=2)
-@pytest.mark.parametrize("parent_units, child_units, shape, vtype, scaled", [
-    ("K", "K", 1, uw.VarType.SCALAR, True),
-    (None, None, 1, uw.VarType.SCALAR, True),
-    (None, None, (2, 3), uw.VarType.MATRIX, True),
-    ("K", None, 1, uw.VarType.SCALAR, False),
-    (None, "K", 1, uw.VarType.SCALAR, False),
-], ids=["both_in_K", "no_units_scalar", "no_units_matrix",
-        "parent_in_K_unscaled", "child_in_K_unscaled"])
-def test_the_parallel_refinement_transfers_refuse_under_reference_scales(
-        reference_scales, parent_units, child_units, shape, vtype, scaled):
-    """The parallel route reads dimensional coordinates as non-dimensional whenever the
-    model has reference quantities, whatever the variables carry (#991). Measured at np 3:
+@pytest.mark.parametrize("parent_units, child_units, shape, vtype", [
+    ("K", "K", 1, uw.VarType.SCALAR),
+    ("cm/yr", "cm/yr", 2, uw.VarType.VECTOR),
+    ("Pa", "Pa", (2, 3), uw.VarType.MATRIX),
+    ("Pa", "Pa", (2, 2), uw.VarType.TENSOR),
+    ("Pa", "Pa", (2, 2), uw.VarType.SYM_TENSOR),
+    (None, None, 1, uw.VarType.SCALAR),
+    (None, None, (2, 3), uw.VarType.MATRIX),
+    ("K", None, 1, uw.VarType.SCALAR),
+    (None, "K", 1, uw.VarType.SCALAR),
+], ids=["both_in_K", "vector", "matrix_2x3", "tensor", "sym_tensor",
+        "no_units_scalar", "no_units_matrix",
+        "parent_in_K_only", "child_in_K_only"])
+def test_the_parallel_refinement_transfers_are_exact_under_reference_scales(
+        reference_scales, parent_units, child_units, shape, vtype):
+    """The parallel route used to read dimensional coordinates as non-dimensional
+    whenever the model had reference quantities (#991). Measured at np 3 on eddab707:
     with units, a scalar out by 968; with none, a scalar out by 2.5 and a 2 x 3 MATRIX
-    by 15; with units on the child only, the restriction out by 3874. Every rank
-    refuses both transfers together, and neither variable is written.
+    by 15; with units on the child only, the restriction out by 3874. It was then
+    refused (#1002). #1003 moved both sites to ``coords_nd`` and the storage layout,
+    so the transfers are now exact for every shape and both are allowed.
 
-    The one-sided cases switch the scaling flag off, which leaves the reference
-    quantities in place, so the model alone refuses them as well. The variables'
-    units are checked too, for a model without reference quantities."""
-    previous = uw.is_nondimensional_scaling_active()
-    uw.use_nondimensional_scaling(scaled)
-    try:
-        _check_the_refusal(parent_units, child_units, shape, vtype)
-    finally:
-        uw.use_nondimensional_scaling(previous)
+    The one-sided cases (units on one variable only) ran with the scaling flag off
+    when that was allowed with reference quantities; that is refused now, so they
+    run scaled like the rest."""
+    _check_the_transfers_are_exact(parent_units, child_units, shape, vtype)
 
 
-def _check_the_refusal(parent_units, child_units, shape, vtype):
-    tag = f"refuse_{parent_units}_{child_units}_{vtype.name}"
+def _check_the_transfers_are_exact(parent_units, child_units, shape, vtype):
+    tag = f"exact_{parent_units}_{child_units}_{vtype.name}".replace("/", "_")
     child, parent_var, child_var = _units_refinement_pair(tag, parent_units, child_units,
                                                           shape, vtype)
     _fill_raw(parent_var, 0.5)
+    child_var.data[:] = 0.0
+    child._refine_prolongate(parent_var, child_var)
+    prolongate_error = _worst_raw_error(child_var, 0.5)
+
     _fill_raw(child_var, 0.25)
+    parent_var.data[:] = 0.0
+    child._refine_restrict(child_var, parent_var)
+    restrict_error = _worst_raw_error(parent_var, 0.25)
 
-    outcomes = []
-    for transfer, source, target in ((child._refine_prolongate, parent_var, child_var),
-                                     (child._refine_restrict, child_var, parent_var)):
-        try:
-            transfer(source, target)
-            outcomes.append("returned")
-        except NotImplementedError as error:
-            outcomes.append("refused" if "#991" in str(error) else str(error))
-    all_outcomes = uw.mpi.comm.allgather(outcomes)
-    child_error = _worst_raw_error(child_var, 0.25)
-    parent_error = _worst_raw_error(parent_var, 0.5)
-
-    assert all_outcomes == [["refused", "refused"]] * uw.mpi.size, (all_outcomes, child_error, parent_error)
-    assert child_error < 1.0e-12 and parent_error < 1.0e-12, (child_error, parent_error)
-
-
-@pytest.mark.mpi(min_size=2)
-def test_the_parallel_refinement_transfers_refuse_with_reference_quantities_and_scaling_off():
-    """``nondimensional_scaling=False`` leaves the flag off, but the coordinates are
-    still dimensional: at np 3 a scalar without units was out by 2.5 and a 2 x 3
-    MATRIX by 15. The model's reference quantities decide, not the flag."""
-    scaling_before = uw.is_nondimensional_scaling_active()
-    uw.get_default_model().set_reference_quantities(
-        nondimensional_scaling=False,
-        length=uw.quantity(1000, "km"), time=uw.quantity(1, "Myr"),
-        mass=uw.quantity(1e24, "kg"), temperature=uw.quantity(1000, "K"))
-    try:
-        _check_the_refusal(None, None, 1, uw.VarType.SCALAR)
-    finally:
-        uw.reset_default_model()
-        uw.use_nondimensional_scaling(scaling_before)
+    assert prolongate_error < 1.0e-9 and restrict_error < 1.0e-9, (prolongate_error, restrict_error)
 
 
 @pytest.mark.mpi(min_size=2)

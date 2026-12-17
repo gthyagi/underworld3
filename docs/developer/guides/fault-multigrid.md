@@ -121,14 +121,14 @@ the slip unchanged (Louis's ruling on #892, which carries the table). The chain 
 copy of the base's finest level and at $4S$ into a copy of the level below, each split
 along its rungs, the band widening with the level) is the measured alternative and
 not the production tail: its levels never carry the patch, and on the same states it
-takes 83 to 166 and 28 to 76. On the production annulus at np 16 (kaiju,
+takes 83 to 166 and 28 to 76. On the production annulus at np 16 (an HPC cluster,
 `development` 25d62812, steps from a TAf checkpoint; the budget is on #892) the two tails do the same
 velocity work, 8.65 against 8.74 F-cycles per solve, in the same time within the
 run-to-run spread, with the same Newton counts and answers; the welded arm carries a
 3584-row patch on one rank and the chain none. The welded tail is no worse there and
 has one hierarchy fewer to build; the campaign drivers' `uw_chain` default moved to 0
 with the build move to `development` (b440b88 in `lmoresi/uw3-campaigns`, accepted on
-kaiju at np 16; the drivers' decisions ledger there,
+the same cluster at np 16; the drivers' decisions ledger there,
 `zg95_lid_regimes/DECISIONS.md`, is the citation). The annulus shows none of the box's gain
 because its band ratio is 3.9 (base finest cell 0.0156, rung spacing 0.004), below
 the smallest ratio in the sweep table; the patch's gain appears from a ratio of about
@@ -174,6 +174,64 @@ one campaign and is the error to recognise.
   database only at its first apply (#892). `test_1090_mg_live_configuration_parallel`
   now reads back every level's live smoother against what was configured. Any
   faulted rotated solve measured between those dates was measured on ILU blocks.
+- The FAC keys leave the options database once a solve has set the levels up
+  from them, on the standard paths as on the rotated one. Left there, a later
+  route that read the same prefix (GAMG on an adapt child, an install whose level
+  had no patch) built a composite with no members and stopped with PETSc error 73
+  (#1015, #1019).
+- A move of the mesh kills the patch (ruling, 2026-11-08, #1017): `mesh.deform`
+  and every mover that commits through `remesh_with_field_transfer` (the
+  smoothing and MMPDE movers), on the standard routes and under `add_fault_bc`.
+  The registered coarse levels of a faulted mesh do not move with it (only the
+  levels of a refined mesh's own hierarchy do, at the next solve), so the hierarchy
+  is installed again without the patch, `pc_fallbacks["custom_mg.fac_patch"]`
+  says so, and a warning says the fault is absent from the preconditioner. The
+  patch is rebuilt as one step of the fault-move cycle: move the fault, re-refine
+  the base from it, and register the new levels with the cut fault
+  (`set_custom_fmg`). Registering the old coarse levels again does not rebuild
+  it: the cover gate declines the patch. A trial move inside `ephemeral_coords`
+  is not a move, and nor is a snapshot restore, which puts the coarse levels back
+  with the fine mesh.
+- A `fac_zone` patch survives a move (2026-11-10). Its blocks are the masked
+  cells' rows, which a node move leaves in place, and it only preconditions: after
+  MMPDE moves the solution matches a fresh registration to the solver tolerance in
+  velocity, pressure and slip, at the same velocity iterations (2-3 at np 1, 2 and
+  4 on a Linux workstation, 14-28 with the patch killed). On a split
+  level the move still drops the structural rows outside the zone. A repartition
+  or a topology change of the finest mesh kills the whole patch.
+- A kept `fac_zone` patch stays on the cells it was given, and the band can
+  leave them. A mover that holds the zone field where it is in space moves the
+  cells under it. On test_1152's fixture the patch's cells held 135 of the 330
+  weak cells after one move, 54 of 260 after two and 31 of 208 after three. The
+  patch still helped: 7 velocity iterations at each move on one rank, against 6
+  with the zone recomputed and 12, 10 and 9 with no patch. The transfers and
+  the level operators of the kept solver are those of a registration made after
+  the move, so the mask is the only difference, and test_1152 holds that: the
+  kept solver takes the count of a registration made after the move with the
+  same mask, and fewer than one with no zone. Over a long run of moves the
+  patch ends on the wrong cells. The remedy is the #1017 one, stated for a
+  zone: after a move, register again with the zone recomputed from the moved
+  field (`set_custom_fmg(..., fac_zone=...)`).
+- A move that keeps the topology keeps the transfers. The hierarchy is installed
+  again after `mesh.deform` or a mover, and a mesh that has moved since it was
+  made is read on the geometry it was built in, so its transfers are those it
+  had before the move (test_1176). Built from the moved coordinates they follow
+  the displacement: on a faulted fixture the rebuilt hierarchy takes 13
+  velocity iterations after each move, against 6 with the transfers kept and 5
+  at rest. It is not cheaper on every move:
+  under an interior mover the count changes by one either way, and a
+  redistribution that carries nodes about four cell widths costs one or two
+  iterations a solve (5 to 6 against 3 to 4 on 2 to 8 ranks). A move still
+  drops the structural patch; it comes back when the base is re-refined from
+  the moved fault and the new levels are registered. This holds for a mover
+  only. A change of topology makes a new mesh and a new hierarchy, and a base
+  that moved before an adapt or a cut goes into the new hierarchy where it
+  stands. A `relax()` of a mesh that has not moved is part of making it. A
+  mover does not replace refinement that adds nodes. Mechanism and counts:
+  [fault-split-multigrid](../subsystems/fault-split-multigrid.md).
+- The first solve after a move reads the moved fields. The mesh-move transfer
+  wrote them without marking the mesh's assembly vector stale, so a solver that
+  had solved before the move assembled with pre-move coefficients (test_1151).
 - The robust (GMRES) smoother under contrast: the fast Richardson variant
   degrades already at $10^{2}$.
 - Check the subdomain probe, not only the iteration count: a patch that
@@ -184,6 +242,12 @@ one campaign and is the error to recognise.
   a level rather than tolerate a large bottom. The coarse solve itself, and
   the rule for it, are on
   [Multigrid preconditioning](../../advanced/multigrid-preconditioning.md).
+- The base should still give every rank a cell. It is partitioned before it is
+  refined and every level keeps that partition, so a rank the base leaves empty
+  holds no cells at any level and does none of the work:
+  `Annulus(cellSize=0.8, refinement=2)` on 8 ranks has cells per rank
+  [48, 48, 0, 64, 0, 64, 64, 64]. A Stokes solve is no longer refused on such a
+  mesh (#962), but no test runs a multigrid hierarchy with an empty rank.
 - The augmented-Lagrangian penalty at $\gamma = 1$ shortens the pressure Schur
   loop once the velocity preconditioner is healthy (22 to 17 iterations, warm
   solve ahead of GAMG outright); $\gamma = 10$ over-stiffens the velocity block
@@ -192,8 +256,8 @@ one campaign and is the error to recognise.
 
 ## Parallel: where the imbalance is, and is not
 
-The base and its coarse levels are balanced at every rank count and nothing in
-the fault machinery touches them. The imbalance is in the add-on levels, in two
+The base and its coarse levels are balanced at every rank count, given a base
+with several cells for each rank, and nothing in the fault machinery touches them. The imbalance is in the add-on levels, in two
 parts, in this order of size:
 
 1. **An adapt-and-cut child inherits the base's partition.** Every refined cell
@@ -209,6 +273,9 @@ parts, in this order of size:
    faulted mesh are the base's own level objects on the base's partition, and
    the one pair that crosses partitions, the base's finest level against the
    faulted mesh, is transferred through the provenance the move records.
+   A base a mover has moved since it was built is partitioned on the positions
+   it was built with, so the placement does not refuse on it, and the transfer
+   of a pair the partition separates is the one of the refinement (#1091).
 2. **The band, its split pairs and the FAC patch are on one rank by
    construction.** That is what the default placement, `seams="gather"`, does:
    `partition_addon` gives the band's region to one rank and moves cells far
@@ -217,7 +284,7 @@ parts, in this order of size:
    extra load on the owning rank for no communication inside the contact solve.
    A network's faults have their cells placed region by region, so their bands
    can sit on different ranks. Measured on the production
-   annulus at np 16 (`development` 25d62812, kaiju's budget): the finest-level
+   annulus at np 16 (`development` 25d62812, the HPC cluster's budget): the finest-level
    patch, 3584 rows at fault depth 0.15 and 7010 rows at 0.45, each time all on
    one rank of 16, and its LU solve runs there for 21 to 28 s a step while the
    other 15 ranks wait, 5 to 6 % of the Stokes solve. At that commit the cost
@@ -231,7 +298,7 @@ parts, in this order of size:
    spread the band's cells across ranks, but not that block. It also cannot
    place a fault that reaches the domain wall as the library stands: it needs
    `mesher="network"`, which refused the trench fault in a serial reproduction on
-   kaiju (2026-11-01) with "the ribbon's cavity reached the domain wall away
+   an HPC cluster (2026-11-01) with "the ribbon's cavity reached the domain wall away
    from the outcrop; the ribbon must clear the other walls", and the ladder,
    which places a wall-reaching fault, takes only `"gather"`.
    The 2000-row cap (`fac_block_rows`, or the `UW_FAC_BLOCK_ROWS` environment

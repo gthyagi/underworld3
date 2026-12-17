@@ -310,15 +310,15 @@ for step in range(0, 51):
 
     stokes.solve(verbose=False, zero_init_guess=False, picard=0)
 
-    delta_t = adv_diff.estimate_dt(v_factor=2.0)
+    delta_t = adv_diff.estimate_dt()
     adv_diff.solve(timestep=delta_t, zero_init_guess=False)
 
     stats = t_soln.stats()
     stats_star = adv_diff.DuDt.psi_star[0].stats()
     
     uw.pprint("Timestep {}, dt {}".format(ts, delta_t))
-        print(stats)
-        print(stats_star)
+    uw.pprint(stats)
+    uw.pprint(stats_star)
 
     if step%5 == 0:
         plot_T_mesh(filename="{}_step_{}".format(os.path.join(output_dir, expt_name),ts))

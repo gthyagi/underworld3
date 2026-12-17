@@ -32,6 +32,10 @@ constant like a number: TransientDarcy packed the magnitude, so 400 kyr went in 
 every step. Steady Darcy's ``solve`` set itself up directly too, and a new source
 left the old SNES alive.
 
+A timestep that varies in space is compiled into the kernels, so a number after it
+must still rebuild them; a setter that looked at the new timestep alone would keep
+the expression.
+
 Viscoelastic Stokes passed before the fix too; it is here because its ``solve`` had
 the same setup, which now goes through ``_build``, and its timestep (``dt_elastic``)
 is a constant as well.
@@ -41,6 +45,7 @@ import pytest
 import sympy
 
 import underworld3 as uw
+from _units_helpers import model_length, model_units
 
 pytestmark = [pytest.mark.level_2, pytest.mark.tier_b]
 
@@ -57,13 +62,13 @@ def _slcn(tag):
     x, y = mesh.X
     T = uw.discretisation.MeshVariable(f"T{tag}", mesh, 1, degree=2)
     V = uw.discretisation.MeshVariable(f"V{tag}", mesh, 2, degree=2)
-    T.array[:, 0, 0] = uw.function.evaluate(sympy.sin(sympy.pi * x) * sympy.sin(sympy.pi * y),
+    T.array[:, 0, 0] = uw.function.evaluate(sympy.sin(sympy.pi * x / model_length()) * sympy.sin(sympy.pi * y / model_length()),
                                             T.coords).reshape(-1)
     V.array[:, 0, :] = uw.function.evaluate(sympy.Matrix([[0.5 - y, x - 0.5]]),
                                             V.coords).reshape(-1, 2)
     s = uw.systems.AdvDiffusionSLCN(mesh, u_Field=T, V_fn=V.sym)
     s.constitutive_model = uw.constitutive_models.DiffusionModel
-    s.constitutive_model.Parameters.diffusivity = 0.1
+    s.constitutive_model.Parameters.diffusivity = model_units(0.1, "m**2/s")
     s.add_dirichlet_bc(0.0, "Bottom")
     return s, lambda: np.asarray(T.array[...]).copy()
 
@@ -72,11 +77,11 @@ def _diffusion(tag):
     mesh = _box()
     x, y = mesh.X
     T = uw.discretisation.MeshVariable(f"T{tag}", mesh, 1, degree=2)
-    T.array[:, 0, 0] = uw.function.evaluate(sympy.sin(sympy.pi * x) * sympy.sin(sympy.pi * y),
+    T.array[:, 0, 0] = uw.function.evaluate(sympy.sin(sympy.pi * x / model_length()) * sympy.sin(sympy.pi * y / model_length()),
                                             T.coords).reshape(-1)
     s = uw.systems.Diffusion(mesh, u_Field=T, order=2, theta=1.0)
     s.constitutive_model = uw.constitutive_models.DiffusionModel
-    s.constitutive_model.Parameters.diffusivity = 0.1
+    s.constitutive_model.Parameters.diffusivity = model_units(0.1, "m**2/s")
     s.add_dirichlet_bc(0.0, "Bottom")
     return s, lambda: np.asarray(T.array[...]).copy()
 
@@ -86,11 +91,11 @@ def _transient_darcy(tag):
     x, y = mesh.X
     h = uw.discretisation.MeshVariable(f"h{tag}", mesh, 1, degree=2)
     v = uw.discretisation.MeshVariable(f"v{tag}", mesh, 2, degree=1)
-    h.array[:, 0, 0] = uw.function.evaluate(sympy.sin(sympy.pi * x) * sympy.sin(sympy.pi * y),
+    h.array[:, 0, 0] = uw.function.evaluate(sympy.sin(sympy.pi * x / model_length()) * sympy.sin(sympy.pi * y / model_length()),
                                             h.coords).reshape(-1)
     s = uw.systems.TransientDarcy(mesh, h, v, order=1, theta=0.5)
     s.constitutive_model = uw.constitutive_models.DarcyFlowModel
-    s.constitutive_model.Parameters.permeability = 1.0
+    s.constitutive_model.Parameters.permeability = model_units(1.0, "m**2")
     s.constitutive_model.Parameters.s = sympy.Matrix([0, 0]).T
     s.storage = 1.0
     s.f = 0.0
@@ -105,8 +110,8 @@ def _viscoelastic_stokes(tag):
     s = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
     s.constitutive_model = uw.constitutive_models.ViscoElasticPlasticFlowModel(
         s.Unknowns, order=1)
-    s.constitutive_model.Parameters.shear_viscosity_0 = 1.0
-    s.constitutive_model.Parameters.shear_modulus = 10.0
+    s.constitutive_model.Parameters.shear_viscosity_0 = model_units(1.0, "Pa*s")
+    s.constitutive_model.Parameters.shear_modulus = model_units(10.0, "Pa")
     s.constitutive_model.Parameters.dt_elastic = TIMESTEPS[0]
     s.add_dirichlet_bc((1.0, 0.0), "Top")
     s.add_dirichlet_bc((-1.0, 0.0), "Bottom")
@@ -125,7 +130,7 @@ def _navier_stokes_slcn(tag):
     p = uw.discretisation.MeshVariable(f"P{tag}", mesh, 1, degree=1)
     s = uw.systems.NavierStokesSLCN(mesh, velocityField=v, pressureField=p, rho=1.0)
     s.constitutive_model = uw.constitutive_models.ViscousFlowModel
-    s.constitutive_model.Parameters.shear_viscosity_0 = 1.0
+    s.constitutive_model.Parameters.shear_viscosity_0 = model_units(1.0, "Pa*s")
     return s, lambda: np.asarray(v.array[...]).copy()
 
 
@@ -181,6 +186,29 @@ def test_a_new_timestep_keeps_the_snes_and_takes_effect(build):
         f"{tag}: the march ends where a fixed timestep's does")
 
 
+# SLCN traces back by the timestep, which must then be a number
+@pytest.mark.parametrize("build", [_diffusion, _transient_darcy],
+                         ids=["diffusion", "transient_darcy"])
+def test_a_number_after_a_varying_timestep_reaches_the_kernels(build):
+    tag = build.__name__
+    results = []
+    for rebuild in (False, True):
+        s, state = build(f"{tag}v{int(rebuild)}")
+        x, _y = s.mesh.X
+        s.solve(timestep=TIMESTEPS[0] * (1 + x), zero_init_guess=False)
+        s.solve(timestep=TIMESTEPS[1], zero_init_guess=False, _force_setup=rebuild)
+        results.append(state())
+    kept, rebuilt = results
+    scale = max(np.abs(rebuilt).max(), 1.0e-30)
+    # a varying timestep is compiled into the kernels; the number after it is a
+    # constant only once the kernels are rebuilt without the expression. A setter
+    # that looked at the new timestep alone kept the old kernels: 1.7e-2 (diffusion)
+    # and 3.6e-2 (TransientDarcy)
+    assert np.abs(kept - rebuilt).max() <= 1.0e-6 * scale, (
+        f"{tag}: a number after a varying timestep differs from a forced setup's by "
+        f"{np.abs(kept - rebuilt).max() / scale:.2e} (relative)")
+
+
 def test_a_new_darcy_source_destroys_the_old_snes():
     mesh = _box()
     x, y = mesh.X
@@ -188,9 +216,9 @@ def test_a_new_darcy_source_destroys_the_old_snes():
     v = uw.discretisation.MeshVariable("v_steady", mesh, 2, degree=1)
     s = uw.systems.SteadyStateDarcy(mesh, h, v)
     s.constitutive_model = uw.constitutive_models.DarcyFlowModel
-    s.constitutive_model.Parameters.permeability = 1.0
+    s.constitutive_model.Parameters.permeability = model_units(1.0, "m**2")
     s.constitutive_model.Parameters.s = sympy.Matrix([0, 0]).T
-    s.f = sympy.sin(sympy.pi * x)
+    s.f = sympy.sin(sympy.pi * x / model_length())
     s.add_dirichlet_bc(0.0, "Bottom")
     s.add_dirichlet_bc(0.0, "Top")
     s.solve()
@@ -205,8 +233,11 @@ def test_a_new_darcy_source_destroys_the_old_snes():
 @pytest.fixture
 def time_scale_20_myr():
     uw.reset_default_model()
+    # A mass scale too: a solver that needs stress is refused in a kinematic
+    # (length and time only) model (units ruling, 2026-11-13).
     uw.get_default_model().set_reference_quantities(length_scale=1000 * uw.units.km,
-                                                    time_scale=20 * uw.units.Myr)
+                                                    time_scale=20 * uw.units.Myr,
+                                                    mass_scale=1.0e24 * uw.units.kg)
     yield
     uw.reset_default_model()
 

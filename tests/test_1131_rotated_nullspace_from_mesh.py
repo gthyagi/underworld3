@@ -28,6 +28,9 @@ Contracts, all exactness properties:
   constraint test then rejects it; one moved the way an MMPDE mover moves it (wall
   vertices sliding along their circles, the interior moving) keeps it, and its
   answer carries no rotation;
+- walls that mix a given normal and the facet-averaged one keep the exemption on
+  the facet-averaged walls and test the given-normal walls on their own rows (#968):
+  an exact normal removes the rotation, a tilted one rejects it;
 - a no-slip wall rejects a declared mode; a box declares none and finds none;
 - the setter refuses a field that is not a rigid rotation, and an add_fault child
   inherits the declaration, written in its own coordinates;
@@ -43,6 +46,7 @@ from mpi4py import MPI
 from petsc4py import PETSc
 
 import underworld3 as uw
+from _units_helpers import model_length, model_units
 from underworld3.adjoint import misfit_duals
 from underworld3.utilities import custom_mg, rotated_bc
 
@@ -88,7 +92,7 @@ def _shell_stokes(name, radial=False, torque=0.0):
     p = uw.discretisation.MeshVariable(f"P{name}", mesh, 1, degree=1)
     stokes = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
     stokes.constitutive_model = uw.constitutive_models.ViscousFlowModel
-    stokes.constitutive_model.Parameters.shear_viscosity_0 = 1.0
+    stokes.constitutive_model.Parameters.shear_viscosity_0 = model_units(1.0, "Pa*s")
     x, y, z = mesh.X
     r = sympy.sqrt(x ** 2 + y ** 2 + z ** 2)
     th = sympy.atan2(y, x)
@@ -110,7 +114,7 @@ def _annulus_stokes(name, mesh=None):
     p = uw.discretisation.MeshVariable(f"P{name}", mesh, 1, degree=1)
     stokes = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
     stokes.constitutive_model = uw.constitutive_models.ViscousFlowModel
-    stokes.constitutive_model.Parameters.shear_viscosity_0 = 1.0
+    stokes.constitutive_model.Parameters.shear_viscosity_0 = model_units(1.0, "Pa*s")
     x, y = mesh.X
     r = sympy.sqrt(x ** 2 + y ** 2)
     th = sympy.atan2(y, x)
@@ -210,12 +214,15 @@ def test_a_wall_moved_off_its_circle_loses_the_exemption(amplitude, exempt):
     assert _normal_velocity(info) < 1.0e-12
 
 
-def test_mixed_given_and_default_normals_warn_that_the_rotation_stays():
-    # the exemption needs every wall on the default normal; a mix is refused, loudly.
-    # On an annulus whose vertices have slid along their circles the default-normal wall
-    # is faceted unevenly and fails the constraint test, so the rotation stays. (On the
-    # annulus as built its edges are equal, the facet-averaged normal is radial at the
-    # vertices, and the rotation passes the test.)
+def test_mixed_given_and_default_normals_remove_the_rotation():
+    # one wall takes the analytic normal, the other the facet-averaged one (#968). On an
+    # annulus whose vertices have slid along their circles the default-normal wall is
+    # faceted unevenly, so a rotation fails the constraint test there by the faceting
+    # error. The exemption covers that wall; the given-normal wall is tested on its own
+    # rows, which the exact normal passes. Development refused the exemption for the
+    # whole set, kept the rotation and warned. (On the annulus as built its edges are
+    # equal, the facet-averaged normal is radial at the vertices, and the rotation
+    # passes the test anyway.)
     mesh, v, stokes = _annulus_stokes("1131x", mesh=_slid_annulus())
     x, y = mesh.X
     r = sympy.sqrt(x ** 2 + y ** 2)
@@ -226,12 +233,145 @@ def test_mixed_given_and_default_normals_warn_that_the_rotation_stays():
         warnings.simplefilter("always")
         stokes.solve()
     info = stokes._rotated_freeslip_info
-    assert info["declared_modes_exempt"] == [False]
+    assert info["converged"], info
+    assert info["declared_modes_exempt"] == [True]
+    assert info["rotation_gauge"]["orthonormal"] == 1, info["rotation_gauge"]
+    mode = info["rotation_gauge"]["modes"][0]
+    # faceted on the default wall, exact on the given one
+    assert mode["viol"] > 1.0e-8 and mode["given_viol"] < 1.0e-12, mode
+    assert abs(_rotation_rate_2d(v)) < 1.0e-10 * _v_rms(v)
+    assert _normal_velocity(info) < 1.0e-12
+    assert not any("take a given normal" in str(w.message) for w in record)
+
+
+def test_a_wrong_given_normal_beside_a_default_wall_rejects_the_rotation():
+    # the exemption does not extend to a given-normal wall: one that is not radial is
+    # not tangent to the rotation and rejects it on its own rows
+    mesh, v, stokes = _annulus_stokes("1131w", mesh=_slid_annulus())
+    x, y = mesh.X
+    r = sympy.sqrt(x ** 2 + y ** 2)
+    tilted = sympy.Matrix([[x / r + 0.1, y / r]]) / sympy.sqrt((x / r + 0.1) ** 2 + (y / r) ** 2)
+    stokes.add_rotated_freeslip_bc(0, "Lower", normal=tilted)
+    stokes.add_rotated_freeslip_bc(0, "Upper")
+    stokes.petsc_use_pressure_nullspace = True
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        stokes.solve()
+    info = stokes._rotated_freeslip_info
+    assert info["declared_modes_exempt"] == [True]
+    assert info["declared_modes_tested_walls"] == ["Lower"]
+    mode = info["rotation_gauge"]["modes"][0]
+    assert not mode["accepted"] and mode["rejected_by"] == "given_wall", mode
+    assert mode["given_viol"] > 1.0e-3, mode
     assert info["rotation_gauge"]["orthonormal"] == 0, info["rotation_gauge"]
+    assert _normal_velocity(info) < 1.0e-12
+    # the rotation stays in the answer, and the solve says so
     with uw.selective_ranks(0) as selected:
         if selected:
-            assert any("take a given normal and the others the facet-averaged one"
-                       in str(w.message) for w in record), [str(w.message) for w in record]
+            messages = [str(w.message) for w in record if "take a given normal that a "
+                        "rotation about the mesh's centre is not tangent to" in str(w.message)]
+            # once per solve, and in the singular for the annulus's one mode
+            assert len(messages) == 1 and messages[0].startswith(
+                "The declared rotation mode is not removed"), messages
+
+
+def test_the_direct_lu_route_warns_when_a_given_wall_rejects_the_rotation():
+    # the LU route builds no null space, so its gauge verdict is the only place to say
+    # that the rotation stays (review round 2, N1: 5.5e-3 of v_rms left, unannounced)
+    mesh, v, stokes = _annulus_stokes("1131u", mesh=_slid_annulus())
+    x, y = mesh.X
+    r = sympy.sqrt(x ** 2 + y ** 2)
+    tilted = sympy.Matrix([[x / r + 0.1, y / r]]) / sympy.sqrt((x / r + 0.1) ** 2 + (y / r) ** 2)
+    stokes.add_rotated_freeslip_bc(0, "Lower", normal=tilted)
+    stokes.add_rotated_freeslip_bc(0, "Upper")
+    stokes.petsc_use_pressure_nullspace = True
+    stokes._rotated_use_lu = True
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        stokes.solve()
+    gauge = stokes._rotated_freeslip_info["rotation_gauge"]
+    assert gauge["modes"][0]["rejected_by"] == "given_wall", gauge
+    messages = [str(w.message) for w in record if "not tangent to" in str(w.message)]
+    with uw.selective_ranks(0) as selected:
+        if selected:
+            assert len(messages) == 1 and messages[0].startswith(
+                "The declared rotation mode is not removed"), messages
+
+
+def test_a_given_normal_wall_off_its_circle_is_tested_against_its_normal():
+    # the sphere test covers the facet-averaged walls only: the given-normal wall here
+    # is pushed off its circle, but the radial normal it is given is still tangent to
+    # the rotation, so the rotation is removed. Taking the sphere test on that wall
+    # refuses the exemption, and the slid default wall's faceting then keeps the
+    # rotation in the answer.
+    moved = _slid_annulus()
+    X = np.array(moved.X.coords)
+    r = np.linalg.norm(X, axis=1)
+    outer = np.isclose(r, 1.0, atol=1.0e-9)
+    theta = np.arctan2(X[:, 1], X[:, 0])
+    X[outer] *= (1.0 + 1.0e-6 * np.cos(3.0 * theta[outer]))[:, None]
+    moved.deform(X)
+    mesh, v, stokes = _annulus_stokes("1131o", mesh=moved)
+    x, y = mesh.X
+    rr = sympy.sqrt(x ** 2 + y ** 2)
+    stokes.add_rotated_freeslip_bc(0, "Lower")
+    stokes.add_rotated_freeslip_bc(0, "Upper", normal=sympy.Matrix([[x / rr, y / rr]]))
+    stokes.petsc_use_pressure_nullspace = True
+    stokes.solve()
+    info = stokes._rotated_freeslip_info
+    assert info["declared_modes_exempt"] == [True]
+    assert info["rotation_gauge"]["orthonormal"] == 1, info["rotation_gauge"]
+    assert abs(_rotation_rate_2d(v)) < 1.0e-10 * _v_rms(v)
+    assert _normal_velocity(info) < 1.0e-12
+
+
+def _split_wall(mesh, wall, names):
+    """Register two boundaries, ``names[0]`` for the facets of ``wall`` with ``y > 0``
+    and ``names[1]`` for the rest: two walls that meet at two seam vertices. They go
+    on the consolidated ``UW_Boundaries`` label, which the rotated path reads."""
+    from enum import Enum
+
+    dm = mesh.dm
+    known = {b.name: b.value for b in mesh.boundaries}
+    values = [max(known.values()) + 1, max(known.values()) + 2]
+    mesh.boundaries = Enum(mesh.boundaries.__name__, {**known, **dict(zip(names, values))})
+    label = dm.getLabel("UW_Boundaries")
+    points = label.getStratumIS(known[wall])
+    for name in names:
+        dm.createLabel(name)
+    own = [dm.getLabel(name) for name in names]
+    coords = dm.getCoordinatesLocal().array.reshape(-1, 2)
+    csec = dm.getCoordinateSection()
+    vs, ve = dm.getDepthStratum(0)
+    fs, fe = dm.getHeightStratum(1)
+    for facet in (points.getIndices() if points else ()):
+        if not fs <= facet < fe:
+            continue
+        ys = [coords[csec.getOffset(int(q)) // 2, 1]
+              for q in dm.getTransitiveClosure(int(facet))[0] if vs <= q < ve]
+        k = 0 if np.mean(ys) > 0.0 else 1
+        label.setValue(int(facet), values[k])
+        own[k].setValue(int(facet), values[k])
+
+
+def test_a_seam_between_a_given_and_a_default_wall_keeps_the_rotation_exempt():
+    # where a given-normal wall meets a facet-averaged one, the seam node's frame
+    # averages both normals; the given wall is tested against its own normal there,
+    # not against that frame, so a genuine rotation is not rejected (review F1:
+    # testing the frame rows rejected it, given_viol 0.096)
+    mesh, v, stokes = _annulus_stokes("1131s", mesh=_slid_annulus())
+    _split_wall(mesh, "Upper", ("UpperN", "UpperS"))
+    x, y = mesh.X
+    r = sympy.sqrt(x ** 2 + y ** 2)
+    stokes.add_rotated_freeslip_bc(0, "Lower")
+    stokes.add_rotated_freeslip_bc(0, "UpperN", normal=sympy.Matrix([[x / r, y / r]]))
+    stokes.add_rotated_freeslip_bc(0, "UpperS")
+    stokes.petsc_use_pressure_nullspace = True
+    stokes.solve()
+    info = stokes._rotated_freeslip_info
+    mode = info["rotation_gauge"]["modes"][0]
+    assert mode["accepted"] and mode["given_viol"] < 1.0e-12, mode
+    assert abs(_rotation_rate_2d(v)) < 1.0e-10 * _v_rms(v)
 
 
 def test_the_direct_lu_route_records_its_verdict_on_the_declared_mode():
@@ -310,7 +450,7 @@ def test_a_box_declares_no_mode_and_finds_none():
     p = uw.discretisation.MeshVariable("P1131b", mesh, 1, degree=1)
     stokes = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
     stokes.constitutive_model = uw.constitutive_models.ViscousFlowModel
-    stokes.constitutive_model.Parameters.shear_viscosity_0 = 1.0
+    stokes.constitutive_model.Parameters.shear_viscosity_0 = model_units(1.0, "Pa*s")
     x, y = mesh.X
     stokes.bodyforce = (0.0, sympy.cos(sympy.pi * x) * sympy.sin(sympy.pi * y))
     for wall in ("Bottom", "Top", "Left", "Right"):
@@ -360,6 +500,9 @@ def test_the_setter_declares_only_rigid_rotations():
     assert mesh.nullspace_rotations == []
 
 
+# the fault is left a traction-free crack on purpose: the test is about the
+# declared rotation, and a law would change its baselines
+@pytest.mark.filterwarnings("ignore:split fault")
 def test_an_add_fault_child_inherits_the_declaration():
     base = uw.meshing.Annulus(radiusOuter=1.0, radiusInner=0.5, cellSize=0.2, refinement=1,
                               qdegree=2)
@@ -405,7 +548,7 @@ def test_a_units_model_shell_solves_with_its_declared_modes(velocity_units):
     # units model, on which np.zeros_like raised TypeError in 3-D (rotated_bc.py:3023 on
     # development eddab707); they are built from coords_nd now. With a velocity that
     # carries units they were then written through its .array, which refuses a plain
-    # array ("Cannot assign plain array", hyperion on d992064d)
+    # array ("Cannot assign plain array", a Linux workstation on d992064d)
     uw.reset_default_model()
     uw.get_default_model().set_reference_quantities(
         length=uw.quantity(1000, "km"), viscosity=uw.quantity(1e21, "Pa*s"),
@@ -419,7 +562,7 @@ def test_a_units_model_shell_solves_with_its_declared_modes(velocity_units):
                                            degree=1)
         stokes = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
         stokes.constitutive_model = uw.constitutive_models.ViscousFlowModel
-        stokes.constitutive_model.Parameters.shear_viscosity_0 = 1.0
+        stokes.constitutive_model.Parameters.shear_viscosity_0 = model_units(1.0, "Pa*s")
         x, y, z = mesh.X
         r = sympy.sqrt(x ** 2 + y ** 2 + z ** 2)
         stokes.bodyforce = (sympy.cos(4 * sympy.atan2(y, x)) * (z / r)
@@ -440,7 +583,7 @@ def test_a_units_model_shell_solves_with_its_declared_modes(velocity_units):
 def test_a_given_normal_is_tested_not_exempt():
     # a circular wall with a given normal that is not radial: the rotation is not
     # tangent to it, so it must take the constraint test and fail it. Exempted, the
-    # solve diverged to a v_rms of 2e7 (hyperion, on c6c2668a)
+    # solve diverged to a v_rms of 2e7 (a Linux workstation, on c6c2668a)
     mesh, v, stokes = _annulus_stokes("1131n")
     x, y = mesh.X
     r = sympy.sqrt(x ** 2 + y ** 2)
@@ -452,6 +595,8 @@ def test_a_given_normal_is_tested_not_exempt():
     info = stokes._rotated_freeslip_info
     assert info["converged"], info
     assert info["declared_modes_exempt"] == [False]
+    # every wall takes a given normal: tested on all of them, with the constraint rows
+    assert info["declared_modes_tested_walls"] == ["Lower", "Upper"]
     assert info["rotation_gauge"]["orthonormal"] == 0, info["rotation_gauge"]
     assert _normal_velocity(info) < 1.0e-12
 
@@ -465,7 +610,7 @@ def test_a_segmented_shell_keeps_its_modes():
     p = uw.discretisation.MeshVariable("P1131s", mesh, 1, degree=1)
     stokes = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
     stokes.constitutive_model = uw.constitutive_models.ViscousFlowModel
-    stokes.constitutive_model.Parameters.shear_viscosity_0 = 1.0
+    stokes.constitutive_model.Parameters.shear_viscosity_0 = model_units(1.0, "Pa*s")
     x, y, z = mesh.X
     r = sympy.sqrt(x ** 2 + y ** 2 + z ** 2)
     stokes.bodyforce = (sympy.cos(4 * sympy.atan2(y, x)) * (z / r)
@@ -527,7 +672,7 @@ def test_the_declaration_is_part_of_the_cached_geometry_and_the_adjoint_record()
 
 def test_a_wall_is_read_from_its_facets_not_every_point_its_label_holds():
     # a label can hold points off the wall: Linux's gmsh labels interior vertices
-    # SegmentedSphericalShell's "Upper" directly (r down to 0.62; hyperion), while the
+    # SegmentedSphericalShell's "Upper" directly (r down to 0.62; a Linux workstation), while the
     # labelled facets lie on the sphere. Label an interior vertex by hand, so the case
     # is the same on every host
     mesh, v, stokes = _annulus_stokes("1131l")
@@ -561,9 +706,10 @@ def test_an_undeclared_box_in_a_units_model_offers_the_cartesian_rotations():
         p = uw.discretisation.MeshVariable("P1131x", mesh, 1, degree=1)
         stokes = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
         stokes.constitutive_model = uw.constitutive_models.ViscousFlowModel
-        stokes.constitutive_model.Parameters.shear_viscosity_0 = 1.0
+        stokes.constitutive_model.Parameters.shear_viscosity_0 = model_units(1.0, "Pa*s")
         x, y, z = mesh.X
-        stokes.bodyforce = sympy.Matrix([[0, 0, sympy.sin(sympy.pi * x) * sympy.sin(sympy.pi * y)]])
+        L = model_length()
+        stokes.bodyforce = sympy.Matrix([[0, 0, sympy.sin(sympy.pi * x / L) * sympy.sin(sympy.pi * y / L)]])
         for wall in ("Bottom", "Top", "Right", "Left", "Front", "Back"):
             stokes.add_rotated_freeslip_bc(0, wall)
         stokes.petsc_use_pressure_nullspace = True
@@ -575,3 +721,32 @@ def test_an_undeclared_box_in_a_units_model_offers_the_cartesian_rotations():
         assert gauge["offered"] == 3 and gauge["orthonormal"] == 0, gauge
     finally:
         uw.reset_default_model()
+
+
+@pytest.mark.parametrize("move", ["as built", "slid along its walls", "translated"])
+def test_a_translated_mesh_is_told_to_redeclare_its_rotation(move):
+    # #969, ruled "warn, don't fit": an annulus translated by deform still declares
+    # its rotation about the origin. Its walls are circles about the new centre, so
+    # the rotation about the origin fails the sphere test, is rejected by the
+    # constraint test, and the rotation about the new centre is never offered: the
+    # answer may carry it while the solve reports converged (0.60 of v_rms measured
+    # at a shift of 1e-3, serial, custom FMG). The note says so and names the
+    # declaration to change. A mesh as built, or moved with its wall vertices
+    # sliding along their circles, keeps the exemption and is told nothing.
+    if move == "as built":
+        mesh = uw.meshing.Annulus(radiusOuter=1.0, radiusInner=0.5, cellSize=0.2, qdegree=3)
+    elif move == "slid along its walls":
+        mesh = _slid_annulus()
+    else:
+        mesh = uw.meshing.Annulus(radiusOuter=1.0, radiusInner=0.5, cellSize=0.2, qdegree=3)
+        mesh.deform(np.array(mesh.X.coords) + np.array([1.0e-3, 0.0]))
+    _mesh, _v, stokes = _annulus_stokes(f"1131t{move[0]}", mesh=mesh)
+    for wall in ("Lower", "Upper"):
+        stokes.add_rotated_freeslip_bc(0, wall)
+    exempt, note = rotated_bc._declared_mode_flags(stokes)
+    if move == "translated":
+        assert exempt == [False]
+        assert "may carry a rigid rotation" in note, note
+        assert "mesh.nullspace_rotations" in note, note
+    else:
+        assert exempt == [True] and note is None, note
