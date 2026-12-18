@@ -8843,6 +8843,10 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
 
 
 
+class _PlacementVolumeError(RuntimeError):
+    """The sewn domain failed the volume conservation check."""
+
+
 def place_thin_volume(dm, patches, width, label=ZONE_LABEL, label_value=1,
                       clearance=0.7, size=None, *, assembly="fuse",
                       mesher=None, embed=None, verbose=False,
@@ -9511,7 +9515,7 @@ def place_thin_volume(dm, patches, width, label=ZONE_LABEL, label_value=1,
     volume_after = np.array([_owned_cell_volume(new)], dtype=float)
     comm.Allreduce(MPI.IN_PLACE, volume_after, op=MPI.SUM)
     if abs(volume_after[0] - volume_before[0]) > 1e-9 * volume_before[0]:
-        raise RuntimeError(
+        raise _PlacementVolumeError(
             f"the placement changed the domain volume: "
             f"{volume_before[0]:.12f} -> {volume_after[0]:.12f}")
 
@@ -9693,6 +9697,71 @@ def _label_mid_surface(dm, spine_points, label, value, triangles=None):
     return n_global
 
 
+def _ribbon_pitch(points, triangles):
+    """Median shortest triangle edge, so diagonals do not set grid spacing."""
+    a, b, c = points[triangles].transpose(1, 0, 2)
+    lengths = [np.linalg.norm(edge, axis=1) for edge in (b - a, c - b, a - c)]
+    pitch = float(np.median(np.minimum.reduce(lengths)))
+    if not np.isfinite(pitch) or pitch <= 0:
+        raise ValueError("Ribbon triangles need positive finite spacing")
+    return pitch
+
+
+def ribbon_background(directions, depths, grid_indices, triangles, *, radius, width, cell_size):
+    """Choose spherical background refinement for a gridded fault ribbon.
+
+    Supply unit radial directions, positive depths, integer grid indices (n, 2)
+    and the sheet triangles. Radius, ribbon width and far-field cell size
+    must use the same length unit as depth. Return unit directions and
+    target lengths in those units. Multiply directions by the outer radius
+    for a dimensional mesh. Only sizing samples are thinned.
+
+    The empirical grading uses depth and projected spacing in ribbon widths.
+    Aim for at least two widths between sizing samples. Keep the original
+    grid if thinning would leave no complete triangles.
+    """
+    from scipy.spatial import Delaunay
+
+    directions = np.asarray(directions, dtype=float)
+    depths = np.asarray(depths, dtype=float)
+    ij = np.asarray(grid_indices)
+    faces = np.asarray(triangles)
+    if not np.isfinite([radius, width, cell_size]).all() or min(radius, width, cell_size) <= 0:
+        raise ValueError("Radius, width and cell size must be positive and finite")
+    if (directions.shape != (len(depths), 3) or depths.ndim != 1
+            or ij.shape != (len(depths), 2) or ij.dtype.kind not in "iu"
+            or not np.allclose(np.linalg.norm(directions, axis=1), 1)
+            or not np.isfinite(depths).all() or np.any(depths < 0)):
+        raise ValueError("Expected unit directions, nonnegative depths and integer grid pairs")
+    if (faces.ndim != 2 or faces.shape[1] != 3 or not len(faces)
+            or faces.dtype.kind not in "iu" or faces.min() < 0 or faces.max() >= len(depths)):
+        raise ValueError("Expected valid indexed triangles")
+
+    ratio = radius * _ribbon_pitch(directions, faces) / width
+    step = int(np.ceil(2 / ratio))
+    if step > 1:
+        keep = (ij % step == 0).all(axis=1)
+        grid = ij[keep] // step
+        if len(grid) >= 3 and np.linalg.matrix_rank(grid - grid[0]) == 2:
+            coarse = Delaunay(grid).simplices
+            coarse = coarse[(np.ptp(grid[coarse], axis=1) <= 1).all(axis=1)]
+            if len(coarse):
+                directions, depths, faces = directions[keep], depths[keep], coarse
+                ratio = radius * _ribbon_pitch(directions, faces) / width
+
+    # Add triangle centres at the shallow rim to cover gaps between targets.
+    shallow = depths < 25.6 * width
+    tip = faces[depths[faces].min(axis=1) < 2 * width]
+    centres = directions[tip].mean(axis=1)
+    centres /= np.linalg.norm(centres, axis=1)[:, None]
+    targets = np.vstack((directions[shallow], centres))
+    depth = np.r_[depths[shallow], np.minimum(depths[tip].mean(axis=1), 2 * width)]
+    bands = np.searchsorted(np.array([.9, 1.4, 2, 3.2, 5.2, 9.6, 18]) * width, depth)
+    sizes = np.array([17, 22, 28, 50, 100, 180, 360, 640])[bands] * width / 100
+    sizes *= 2 * max(1, int(ratio))
+    return targets, np.minimum(sizes, min(8 * width, cell_size / 2))
+
+
 def place_fault_ribbon(base_mesh, sheet, width, *, normals=None,
                        label="Fault", label_value=41, band_label="Band",
                        band_value=71, margin_rings=2, mid_level=True,
@@ -9768,7 +9837,13 @@ def place_fault_ribbon(base_mesh, sheet, width, *, normals=None,
     mid_level : bool
         Also build the band at 2:1 (UNSPLIT) on the base mesh — the
         bridge level of the composed hierarchy.
-    clearance : float
+    clearance : float or "auto"
+        For indexed triangles, "auto" starts at 0.9 when the median short
+        edge spans less than three widths, otherwise 0.7. On a volume
+        mismatch retry the other clearance and finally 1.1 on the same
+        original mesh. All checks remain active. The successful value and
+        attempted values are returned in info["clearance"] and
+        info["clearance_attempts"]. Numeric values request a single attempt.
         Carve clearance, in local-h units. The default 0.3 is the
         measured production choice: the ``0.6 * width`` floor governs,
         keeping the unstructured fill shell thin (at the default 0.7 the
@@ -9810,11 +9885,18 @@ def place_fault_ribbon(base_mesh, sheet, width, *, normals=None,
 
     if refine_to is not None and triangles is None:
         raise ValueError("refine_to requires indexed triangles")
+    automatic = clearance == "auto"
+    if automatic and triangles is None:
+        raise ValueError("Automatic clearance requires indexed triangles")
+    candidates = (clearance,)
     G = np.asarray(sheet, dtype=float)
     if triangles is not None:
         if split or mid_level or margin_rings != 0:
             raise ValueError("triangles requires split=False, mid_level=False, margin_rings=0")
         triangles, Gb, Nb = _triangle_ribbon_data(G, triangles, normals)
+        if automatic:
+            dense = _ribbon_pitch(G, triangles) < 3 * width
+            candidates = (0.9, 0.7, 1.1) if dense else (0.7, 0.9, 1.1)
         if refine_to is not None:
             Gb, triangles, Nb, parents = _refine_ribbon_sheet(
                 Gb, triangles, Nb, width, refine_to)
@@ -9850,10 +9932,21 @@ def place_fault_ribbon(base_mesh, sheet, width, *, normals=None,
             np.linalg.norm(np.diff(G, axis=0), axis=2).mean(),
             np.linalg.norm(np.diff(G, axis=1), axis=2).mean()]))
 
-    dm_fine, info_f = place_thin_volume(
-        base_mesh.dm, [(Gb, Nb)], width, label=band_label,
-        label_value=band_value, clearance=clearance, size=spacing,
-        mesher="ladder", verbose=verbose, triangles=triangles)
+    for attempt, clearance in enumerate(candidates, start=1):
+        try:
+            dm_fine, info_f = place_thin_volume(
+                base_mesh.dm, [(Gb, Nb)], width, label=band_label,
+                label_value=band_value, clearance=clearance, size=spacing,
+                mesher="ladder", verbose=verbose, triangles=triangles)
+            break
+        except _PlacementVolumeError as error:
+            if attempt == len(candidates):
+                raise _PlacementVolumeError(
+                    f"{error} (attempted clearances {candidates})") from error
+            if verbose:
+                import underworld3 as uw
+                uw.pprint(f"Clearance {clearance} failed volume conservation, "
+                          f"retrying with {candidates[attempt]}")
     n_slit = _label_mid_surface(dm_fine, G, label, label_value, triangles)
 
     members = {b.name: b.value for b in base_mesh.boundaries}
@@ -9900,6 +9993,8 @@ def place_fault_ribbon(base_mesh, sheet, width, *, normals=None,
             "n_cells": int(mesh.dm.getHeightStratum(0)[1]),
             "n_mid_cells": int(n_mid),
             "spacing": spacing,
+            "clearance": clearance,
+            "clearance_attempts": candidates[:attempt],
             "footprint": footprint}
     if refine_to is not None:
         info.update(sheet_points=Gb, sheet_triangles=triangles,
