@@ -28,6 +28,42 @@ import underworld3.cython.petsc_discretisation
 import sympy
 
 
+def _regional_corners(sw, se, ne, nw):
+    """Return a convex geographic footprint in Gmsh point order (NE, NW, SW, SE)."""
+    if se is None and nw is None:
+        return np.array([ne, (sw[0], ne[1]), sw, (ne[0], sw[1])], dtype=float)
+    if se is None or nw is None:
+        raise ValueError("Supply SEcorner and NWcorner together")
+    corners = np.asarray([ne, nw, sw, se], dtype=float)
+    if corners.shape != (4, 2) or not np.isfinite(corners).all():
+        raise ValueError("Each corner must be a finite longitude, latitude pair")
+    if np.any(np.abs(corners[:, 1]) >= 90):
+        raise ValueError("Regional corners must lie strictly between the poles")
+    # Use one continuous longitude interval for boxes crossing the dateline.
+    corners[:, 0] = np.degrees(np.unwrap(np.radians(corners[:, 0])))
+    if np.ptp(corners[:, 0]) >= 180:
+        raise ValueError("Regional corners must span less than 180 degrees longitude")
+    dx, dy = (np.roll(corners, -1, axis=0) - corners).T
+    turns = dx * np.roll(dy, -1) - dy * np.roll(dx, -1)
+    if np.any(turns <= 0):
+        raise ValueError("Regional corners must form a convex counterclockwise SW, SE, NE, NW loop")
+    return corners
+
+
+def _geographic_edge_controls(start, end):
+    """Fit a spherical edge that is straight in longitude and latitude."""
+    # Chebyshev nodes resolve the trigonometric map even on long regional
+    # edges. Only the CAD guide is curved, the mesh cells remain linear.
+    degree = 16
+    t = (1 - np.cos(np.linspace(0, np.pi, degree + 1))) / 2
+    lon, lat = (start + t[:, None] * (end - start)).T
+    xyz = np.column_stack(uw.coordinates.geographic_to_cartesian(lon, lat, 0, 1, 1))
+    basis = np.column_stack([
+        math.comb(degree, k) * t**k * (1 - t)**(degree - k) for k in range(degree + 1)
+    ])
+    return np.linalg.solve(basis, xyz)[1:-1]
+
+
 @timing.routine_timer_decorator
 def RegionalSphericalBox(
     radiusOuter: float = 1.0,
@@ -46,6 +82,8 @@ def RegionalSphericalBox(
     gmsh_verbosity=0,
     verbose=False,
     *,
+    SEcorner=None,
+    NWcorner=None,
     cellSize=None,
     refinement_points=None,
     refinement_sizes=None,
@@ -68,6 +106,13 @@ def RegionalSphericalBox(
         Southwest corner as [longitude, latitude] in degrees.
     NEcorner : list of float, default=[+45, +45]
         Northeast corner as [longitude, latitude] in degrees.
+    SEcorner, NWcorner : pair of floats, optional
+        Supply both additional [longitude, latitude] pairs for a rotated or
+        skewed footprint. SW, SE, NE, NW must form a convex counterclockwise
+        loop spanning less than 180 degrees longitude, excluding the poles.
+        Edges interpolate longitude and latitude linearly across the shortest
+        longitude interval. Omitting both retains the original great-circle
+        arcs between the corners of a longitude-latitude box.
     numElementsLon : int, default=5
         Number of elements in the longitude direction.
     numElementsLat : int, default=5
@@ -117,10 +162,8 @@ def RegionalSphericalBox(
 
         - ``Lower``: Inner surface at :math:`r = r_{inner}`
         - ``Upper``: Outer surface at :math:`r = r_{outer}`
-        - ``North``: Northern boundary at :math:`\phi = \phi_{max}`
-        - ``South``: Southern boundary at :math:`\phi = \phi_{min}`
-        - ``East``: Eastern boundary at :math:`\lambda = \lambda_{max}`
-        - ``West``: Western boundary at :math:`\lambda = \lambda_{min}`
+        - ``North``, ``South``: sides NW to NE and SW to SE.
+        - ``East``, ``West``: sides SE to NE and SW to NW.
 
         The mesh uses a SPHERICAL coordinate system and includes a refinement
         callback that snaps boundary nodes to true spherical geometry.
@@ -176,68 +219,8 @@ def RegionalSphericalBox(
         East = 6
         West = 5
 
-    lt_min = np.radians(SWcorner[1])
-    lt_max = np.radians(NEcorner[1])
-    ln_min = np.radians(SWcorner[0])
-    ln_max = np.radians(NEcorner[0])
-
-    p2 = (
-        radiusOuter * np.cos(lt_max) * np.cos(ln_max),
-        radiusOuter * np.cos(lt_max) * np.sin(ln_max),
-        radiusOuter * np.sin(lt_max),
-    )
-
-    p3 = (
-        radiusOuter * np.cos(lt_max) * np.cos(ln_min),
-        radiusOuter * np.cos(lt_max) * np.sin(ln_min),
-        radiusOuter * np.sin(lt_max),
-    )
-
-    p4 = (
-        radiusOuter * np.cos(lt_min) * np.cos(ln_min),
-        radiusOuter * np.cos(lt_min) * np.sin(ln_min),
-        radiusOuter * np.sin(lt_min),
-    )
-
-    p5 = (
-        radiusOuter * np.cos(lt_min) * np.cos(ln_max),
-        radiusOuter * np.cos(lt_min) * np.sin(ln_max),
-        radiusOuter * np.sin(lt_min),
-    )
-
-    p6 = (
-        radiusInner * np.cos(lt_max) * np.cos(ln_max),
-        radiusInner * np.cos(lt_max) * np.sin(ln_max),
-        radiusInner * np.sin(lt_max),
-    )
-
-    p7 = (
-        radiusInner * np.cos(lt_max) * np.cos(ln_min),
-        radiusInner * np.cos(lt_max) * np.sin(ln_min),
-        radiusInner * np.sin(lt_max),
-    )
-
-    p8 = (
-        radiusInner * np.cos(lt_min) * np.cos(ln_min),
-        radiusInner * np.cos(lt_min) * np.sin(ln_min),
-        radiusInner * np.sin(lt_min),
-    )
-
-    p9 = (
-        radiusInner * np.cos(lt_min) * np.cos(ln_max),
-        radiusInner * np.cos(lt_min) * np.sin(ln_max),
-        radiusInner * np.sin(lt_min),
-    )
-
-    # lat_south = np.radians(centralLatitude - latitudeExtent/2)
-    # lat_north = np.radians(centralLatitude + latitudeExtent/2)
-
-    # ss = min(longitudeExtent / 90, 1.99) * np.cos(lat_south)/np.cos(np.pi/4)
-    # sn = min(longitudeExtent / 90, 1.99) * np.cos(lat_north)/np.cos(np.pi/4)
-    # t = min(latitudeExtent / 90, 1.99)
-
-    # r1 = radiusInner / np.sqrt(3)
-    # r2 = radiusOuter / np.sqrt(3)
+    corners = _regional_corners(SWcorner, SEcorner, NEcorner, NWcorner)
+    directions = np.column_stack(uw.coordinates.geographic_to_cartesian(*corners.T, 0, 1, 1))
 
     if filename is None:
         if uw.mpi.rank == 0:
@@ -254,33 +237,29 @@ def RegionalSphericalBox(
         gmsh.option.setNumber("Mesh.Algorithm3D", 4)
         gmsh.model.add("Cubed Sphere")
 
-        center_point = gmsh.model.geo.addPoint(0.0, 0.0, 0.0, tag=1)
+        geo = gmsh.model.geo
+        geo.addPoint(0.0, 0.0, 0.0, tag=1)
+        radii = (radiusOuter, radiusInner)
+        for layer, radius in enumerate(radii):
+            for index, point in enumerate(radius * directions):
+                geo.addPoint(*point, tag=2 + 4 * layer + index)
 
-        gmsh.model.geo.addPoint(p2[0], p2[1], p2[2], tag=2)
-        gmsh.model.geo.addPoint(p3[0], p3[1], p3[2], tag=3)
-        gmsh.model.geo.addPoint(p4[0], p4[1], p4[2], tag=4)
-        gmsh.model.geo.addPoint(p5[0], p5[1], p5[2], tag=5)
-
-        gmsh.model.geo.addCircleArc(3, 1, 2, tag=1)
-        gmsh.model.geo.addCircleArc(2, 1, 5, tag=2)
-        gmsh.model.geo.addCircleArc(5, 1, 4, tag=3)
-        gmsh.model.geo.addCircleArc(4, 1, 3, tag=4)
-
-        gmsh.model.geo.addCurveLoop([1, 2, 3, 4], tag=1)
-        gmsh.model.geo.addSurfaceFilling([1], tag=1, sphereCenterTag=1)
-
-        gmsh.model.geo.addPoint(p6[0], p6[1], p6[2], tag=6)
-        gmsh.model.geo.addPoint(p7[0], p7[1], p7[2], tag=7)
-        gmsh.model.geo.addPoint(p8[0], p8[1], p8[2], tag=8)
-        gmsh.model.geo.addPoint(p9[0], p9[1], p9[2], tag=9)
-
-        gmsh.model.geo.addCircleArc(7, 1, 6, tag=5)
-        gmsh.model.geo.addCircleArc(6, 1, 9, tag=6)
-        gmsh.model.geo.addCircleArc(9, 1, 8, tag=7)
-        gmsh.model.geo.addCircleArc(8, 1, 7, tag=8)
-
-        gmsh.model.geo.addCurveLoop([5, 6, 7, 8], tag=2)
-        gmsh.model.geo.addSurfaceFilling([2], tag=2, sphereCenterTag=1)
+        # Keep the same corner and curve tags on both shells so the radial
+        # lines and named side walls retain their original orientations.
+        edges = [(1, 0), (0, 3), (3, 2), (2, 1)]
+        for layer, radius in enumerate(radii):
+            offset = 4 * layer
+            for tag, (i, j) in enumerate(edges, start=offset + 1):
+                first, last = offset + 2 + i, offset + 2 + j
+                if SEcorner is None:
+                    geo.addCircleArc(first, 1, last, tag=tag)
+                else:
+                    controls = _geographic_edge_controls(corners[i], corners[j])
+                    interior = [geo.addPoint(*p) for p in radius * controls]
+                    geo.addBezier([first, *interior, last], tag=tag)
+            curves = list(range(offset + 1, offset + 5))
+            geo.addCurveLoop(curves, tag=layer + 1)
+            geo.addSurfaceFilling([layer + 1], tag=layer + 1, sphereCenterTag=1)
 
         gmsh.model.geo.addLine(2, 6, tag=9)
         gmsh.model.geo.addLine(3, 7, tag=10)
