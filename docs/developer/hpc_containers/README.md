@@ -95,3 +95,32 @@ singularity pull docker://ghcr.io/underworldcode/underworld3-gadi:latest
 ```
 
 How to run on each system is in the `uw3-hpc-install-run` repo.
+
+## Gadi mesh creation experiments
+
+`gmsh.gadi` rebuilds the current UW3 source on the pinned development
+runtime. It reuses PETSc and installs the new modules under
+`/opt/uw3-mesh`. From a clean repository root, build both variants with
+
+```bash
+revision=$(git rev-parse HEAD)
+context=$(mktemp -d)
+git archive HEAD src setup.py setup.cfg pyproject.toml README.md LICENSE.md |
+    tar -x -C "$context"
+mkdir "$context/wheels"
+for v in 4.15.2 5.0.0; do
+    python -m pip download --only-binary=:all: --no-deps \
+        --platform manylinux_2_24_x86_64 -d "$context/wheels" "gmsh==$v"
+    docker build --platform linux/amd64 -f docs/developer/hpc_containers/gmsh.gadi \
+        --build-arg REVISION="$revision" --build-arg GMSH_VERSION="$v" \
+        -t "uw3-gmsh:$v-${revision:0:8}" "$context"
+done
+```
+
+Use the complete image or bind its entire `/opt/uw3-mesh` directory
+read-only at the same path over a SIF made from the identical base digest.
+For the latter, prepend `/opt/uw3-mesh/python` to the container's
+`PYTHONPATH`. Verify the revision file, Gmsh library and UW3 native
+module paths inside the PBS job before running
+`scripts/sessions/spherical_mesh_only.py`. Keep the host OpenMPI
+injection from the Gadi job template.

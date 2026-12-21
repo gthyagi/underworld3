@@ -65,6 +65,30 @@
 
 ## Spherical Meshes
 
+For tetrahedral shells, pass `in_memory=True` to transfer Gmsh nodes,
+tetrahedra and physical groups directly to PETSc. Omit `filename`.
+This skips intermediate MSH and HDF5 files. The default file path is unchanged.
+
+```python
+import underworld3 as uw
+
+mesh = uw.meshing.SphericalShell(
+    radiusInner=0.5, radiusOuter=1.0, cellSize=1/8,
+    refinement=1, in_memory=True,
+)
+```
+
+Rank zero builds the entire base mesh. PETSc distributes it, then refines
+each tetrahedron into eight children per level. A nominal spacing of 1/16
+in this example does not imply uniform edge lengths. Use a base that fits
+on rank zero. The same option works with `SphericalShellInternalBoundary`
+and `RegionalSphericalBox(simplex=True)`.
+
+To measure creation without setting up a solver, run
+`mpiexec -n 4 python scripts/sessions/spherical_mesh_only.py --case kramer --ranks 4`.
+Use `--file` for the disk comparison. The reported hierarchy time includes
+distribution. Peak resident memory includes imports and stops before validation.
+
 ### SphericalShell
 
 ```{eval-rst}
