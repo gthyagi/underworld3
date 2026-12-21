@@ -155,3 +155,79 @@ def label_geological_objects(dm, *, polylines=None, surfaces=None, volumes=None)
         dm.getLabel(name).setStratumIS(1, index)
         index.destroy()
     return {name: len(points) for name, points in groups.items()}
+
+
+def blend_plate_thickness(points, thickness, trench_edges, *, width):
+    """Continue incoming plate thickness into slab columns across a trench.
+
+    Parameters
+    ----------
+    points : array (N, D)
+        Replicated column locations on a common reference surface. Distances
+        are Cartesian chord lengths. Use surface positions before extrusion.
+    thickness : array (N,)
+        Positive thicknesses on the slab footprint, with the incoming plate
+        values already assigned to the shared trench vertices.
+    trench_edges : integer array (E, 2)
+        Pairs of indices into points defining the trench polyline.
+    width : float
+        Distance from the trench at which the original slab values resume,
+        in the same length units as points.
+
+    Returns
+    -------
+    numpy.ndarray
+        Blended thickness. A cubic smoothstep joins the linearly interpolated
+        value on the closest segment to the sampled thickness. Its weight has
+        zero derivative at both ends. The trench and far field stay exact.
+    """
+    from scipy.spatial import cKDTree
+
+    x = np.asarray(points, dtype=float)
+    h = np.asarray(thickness, dtype=float)
+    edges = np.asarray(trench_edges)
+    if x.ndim != 2 or h.shape != (len(x),) or not np.isfinite(x).all():
+        raise ValueError("Provide one thickness per finite column location")
+    if (
+        not np.isfinite(width)
+        or width <= 0
+        or not np.isfinite(h).all()
+        or np.any(h <= 0)
+    ):
+        raise ValueError("Thickness and width must be finite and positive")
+    if (
+        edges.ndim != 2
+        or edges.shape[1] != 2
+        or not len(edges)
+        or edges.dtype.kind not in "iu"
+        or edges.min() < 0
+        or edges.max() >= len(x)
+    ):
+        raise ValueError("Expected valid trench edge indices")
+    a, b = edges.T
+    delta = x[b] - x[a]
+    length2 = np.sum(delta**2, axis=1)
+    if np.any(length2 == 0):
+        raise ValueError("Trench segments must have positive length")
+
+    # A segment within width has its midpoint within width plus half its length.
+    centres = cKDTree(x[a] + delta / 2)
+    candidates = centres.sparse_distance_matrix(
+        cKDTree(x), width + np.sqrt(length2.max()) / 2, output_type="coo_matrix"
+    )
+    edge, node = candidates.row, candidates.col
+    offset = x[node] - x[a[edge]]
+    fraction = np.clip(np.sum(offset * delta[edge], axis=1) / length2[edge], 0, 1)
+    distance = np.linalg.norm(offset - fraction[:, None] * delta[edge], axis=1)
+    # Break equal-distance ties by input edge order on every rank.
+    order = np.lexsort((edge, distance, node))
+    rows = order[np.unique(node[order], return_index=True)[1]]
+    shared = np.zeros(len(x), dtype=bool)
+    shared[edges] = True
+    rows = rows[(distance[rows] < width) & ~shared[node[rows]]]
+    i, j = node[rows], edge[rows]
+    incoming = h[a[j]] + fraction[rows] * (h[b[j]] - h[a[j]])
+    t = distance[rows] / width
+    result = h.copy()
+    result[i] = incoming + t**2 * (3 - 2 * t) * (h[i] - incoming)
+    return result

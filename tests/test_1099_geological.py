@@ -52,3 +52,20 @@ def test_thin_layer_backtracking():
     )
     # The initial scaled Jacobian is below the cutoff, so no loss is allowed.
     np.testing.assert_array_equal(y, x)
+
+
+@pytest.mark.tier_b
+def test_blend_plate_thickness():
+    # A ten-unit segment has thickness 90 at its midpoint. The cubic
+    # weights at one quarter and one half width are 5/32 and 1/2.
+    x = [[0, 0], [10, 0], [5, 1], [5, 2], [5, 4], [5, 5], [10, 2]]
+    h = np.array([80, 100, 122, 122, 122, 122, 120])
+    result = uw.meshing.blend_plate_thickness(x, h, [[0, 1]], width=4)
+    np.testing.assert_array_equal(result, [80, 100, 95, 106, 122, 122, 110])
+    np.testing.assert_array_equal(h, [80, 100, 122, 122, 122, 122, 120])
+
+
+@pytest.mark.tier_b
+def test_blend_rejects_degenerate_trench():
+    with pytest.raises(ValueError, match="positive length"):
+        uw.meshing.blend_plate_thickness([[0, 0], [0, 0]], [80, 100], [[0, 1]], width=4)
