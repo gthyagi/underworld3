@@ -15,6 +15,7 @@ import os
 import math
 
 import underworld3 as uw
+from underworld3.meshing._grading import _set_size_field, _size_samples
 from underworld3.meshing._mesh_files import mesh_file_dir, write_gmsh
 from underworld3.meshing._sphere_surface import _generate_volume_on_convex_spheres
 from underworld3.discretisation import Mesh
@@ -44,6 +45,11 @@ def RegionalSphericalBox(
     coarsening=None,
     gmsh_verbosity=0,
     verbose=False,
+    *,
+    cellSize=None,
+    refinement_points=None,
+    refinement_sizes=None,
+    grading=0.3,
 ):
     r"""
     Create a regional spherical box mesh (cubed-sphere section).
@@ -89,6 +95,20 @@ def RegionalSphericalBox(
         Gmsh output verbosity level.
     verbose : bool, default=False
         Print diagnostic information.
+
+    cellSize : float, optional
+        Far-field edge length for a graded simplex mesh. With
+        ``refinement_points`` and ``refinement_sizes``, replaces the three
+        element counts. The default retains the transfinite grid.
+    refinement_points : array_like of shape (N, 3), optional
+        Cartesian samples in mesh units, identical on every rank. They guide
+        sizing only. Use ``add_conforming_sheet`` to embed a surface.
+    refinement_sizes : float or array_like of shape (N,), optional
+        Target edge lengths at the samples, smaller than ``cellSize``.
+        Use a small number of distinct sizes, one distance field per size.
+    grading : float, default 0.3
+        Growth in target length per unit distance beyond one target edge
+        from each sample. The smallest target wins where bands overlap.
 
     Returns
     -------
@@ -141,6 +161,12 @@ def RegionalSphericalBox(
     """
 
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
+
+    graded = any(value is not None for value in (cellSize, refinement_points, refinement_sizes))
+    if graded:
+        if not simplex or cellSize is None or refinement_sizes is None:
+            raise ValueError("Regional grading requires simplex=True, cellSize and refinement_sizes")
+        samples, sizes = _size_samples(refinement_points, refinement_sizes, cellSize, grading)
 
     class boundaries(Enum):
         Lower = 1
@@ -297,46 +323,31 @@ def RegionalSphericalBox(
         gmsh.model.addPhysicalGroup(2, [5], boundaries.East.value)
         gmsh.model.setPhysicalName(2, boundaries.East.value, "East")
 
-        gmsh.model.addPhysicalGroup(3, [1, 2], 99999)
+        gmsh.model.addPhysicalGroup(3, [1], 99999)
         gmsh.model.setPhysicalName(3, 99999, "Elements")
 
-        ## We need to know which surface !!
-        # for _, line in gmsh.model.get_entities(1):
-        #     gmsh.model.mesh.setTransfiniteCurve(line, numNodes=numElements + 1)
-        #
-        #
-        #
+        try:
+            if graded:
+                _set_size_field(gmsh.model.geo, samples, sizes, cellSize, grading)
+            else:
+                for curve in (1, 3, 5, 7):
+                    gmsh.model.mesh.setTransfiniteCurve(curve, numElementsLon + 1)
+                for curve in (2, 4, 6, 8):
+                    gmsh.model.mesh.setTransfiniteCurve(curve, numElementsLat + 1)
+                for curve in (9, 10, 11, 12):
+                    gmsh.model.mesh.setTransfiniteCurve(curve, numElementsDepth + 1)
+                for _, surface in gmsh.model.get_entities(2):
+                    gmsh.model.mesh.setTransfiniteSurface(surface)
+                    if not simplex:
+                        gmsh.model.mesh.set_recombine(2, surface)
+                if not simplex:
+                    for _, volume in gmsh.model.get_entities(3):
+                        gmsh.model.mesh.set_transfinite_volume(volume)
 
-        gmsh.model.mesh.setTransfiniteCurve(1, numNodes=numElementsLon + 1)
-        gmsh.model.mesh.setTransfiniteCurve(2, numNodes=numElementsLat + 1)
-        gmsh.model.mesh.setTransfiniteCurve(3, numNodes=numElementsLon + 1)
-        gmsh.model.mesh.setTransfiniteCurve(4, numNodes=numElementsLat + 1)
-
-        gmsh.model.mesh.setTransfiniteCurve(5, numNodes=numElementsLon + 1)
-        gmsh.model.mesh.setTransfiniteCurve(6, numNodes=numElementsLat + 1)
-        gmsh.model.mesh.setTransfiniteCurve(7, numNodes=numElementsLon + 1)
-        gmsh.model.mesh.setTransfiniteCurve(8, numNodes=numElementsLat + 1)
-
-        gmsh.model.mesh.setTransfiniteCurve(9, numNodes=numElementsDepth + 1)
-        gmsh.model.mesh.setTransfiniteCurve(10, numNodes=numElementsDepth + 1)
-        gmsh.model.mesh.setTransfiniteCurve(11, numNodes=numElementsDepth + 1)
-        gmsh.model.mesh.setTransfiniteCurve(12, numNodes=numElementsDepth + 1)
-
-        for _, surface in gmsh.model.get_entities(2):
-            gmsh.model.mesh.setTransfiniteSurface(surface)
-            if not simplex:
-                gmsh.model.mesh.set_recombine(2, surface)
-
-        if not simplex:
-            for _, volume in gmsh.model.get_entities(3):
-                gmsh.model.mesh.set_transfinite_volume(volume)
-                # if not simplex:
-                gmsh.model.mesh.set_recombine(3, volume)
-
-        # Generate Mesh
-        _generate_volume_on_convex_spheres()
-        write_gmsh(uw_filename)
-        gmsh.finalize()
+            _generate_volume_on_convex_spheres()
+            write_gmsh(uw_filename)
+        finally:
+            gmsh.finalize()
 
     def spherical_mesh_refinement_callback(dm):
         r_o = radiusOuter

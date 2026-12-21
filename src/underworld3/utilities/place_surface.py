@@ -1487,6 +1487,11 @@ def _reach_query(X, reach):
     return query
 
 
+# For a regional sheet the all-pairs point/triangle table can have billions
+# of entries. Small patches retain the direct distance calculation.
+_TREE_FACETS = 1024
+
+
 def _sheet_distance_within(X, pts, tris, reach):
     """Point-to-sheet distance, EXACT wherever it is below ``reach``.
 
@@ -1503,6 +1508,9 @@ def _sheet_distance_within(X, pts, tris, reach):
     best = 2.0 * np.maximum(reach, 1e-30)
     if not len(X) or not len(tris):
         return best
+    if len(tris) >= _TREE_FACETS:
+        distances = _sheet_distance(X, pts, tris)
+        return np.where(distances <= reach, distances, best)
     query = _reach_query(X, reach)
     for t in tris:
         A, B, C = pts[t[0]], pts[t[1]], pts[t[2]]
@@ -1518,40 +1526,17 @@ def _sheet_distance_within(X, pts, tris, reach):
 def _sheet_distance(X, pts, tris):
     """Distance from each point of ``X`` to a triangulated sheet.
 
-    Exact point-to-triangle distance, looped over the sheet's triangles and
-    vectorised over the query points — the sheet is small (hundreds of
-    triangles) and the mesh is what is large.
+    Share the nearest-facet calculation for full-resolution fault sheets.
     """
-    best = np.full(len(X), np.inf)
-    for t in tris:
-        A, B, C = pts[t[0]], pts[t[1]], pts[t[2]]
-        ab, ac = B - A, C - A
-        n = np.cross(ab, ac)
-        nn = float(n @ n)
-        rel = X - A
-        # Barycentric coordinates of the plane projection.
-        d00, d01, d11 = float(ab @ ab), float(ab @ ac), float(ac @ ac)
-        d20, d21 = rel @ ab, rel @ ac
-        denom = d00 * d11 - d01 * d01
-        v = (d11 * d20 - d01 * d21) / denom
-        w = (d00 * d21 - d01 * d20) / denom
-        inside = (v >= 0.0) & (w >= 0.0) & (v + w <= 1.0)
-        d_plane = np.abs(rel @ n) / np.sqrt(nn)
-        # Outside the triangle: distance to the nearest of its three edges.
-        d_edge = np.full(len(X), np.inf)
-        for P, Q in ((A, B), (B, C), (C, A)):
-            e = Q - P
-            u = np.clip(((X - P) @ e) / float(e @ e), 0.0, 1.0)
-            d_edge = np.minimum(
-                d_edge, np.linalg.norm(X - (P + u[:, None] * e), axis=1))
-        best = np.minimum(best, np.where(inside, d_plane, d_edge))
-    return best
+    return _nearest_facet(X, pts, tris)[0]
 
 
 def _nearest_facet(X, pts, tris):
-    """``(distance, facet index)`` from each point of ``X`` to a
-    triangulated sheet — :func:`_sheet_distance` keeping the argmin, for
-    when the answer is WHICH facet a point lies on, not how far it is."""
+    """Distance and original index of the nearest triangle for each query."""
+    if len(tris) >= _TREE_FACETS:
+        from underworld3.utilities._facet_tree import nearest_facets
+
+        return nearest_facets(X, pts, tris)
     best = np.full(len(X), np.inf)
     which = np.zeros(len(X), dtype=np.int64)
     for k, t in enumerate(tris):
@@ -1968,7 +1953,14 @@ def _carve_cavity_3d(dm, X, cells, sheet_pts, sheet_tris, clearance,
 
     drop = victim[cells].any(axis=1)
     cen = X[cells].mean(axis=1)
-    cen_query = _reach_query(cen, h_cell)
+    # A large triangle can span millions of empty fine-grid bins. Query
+    # one spatial tree per diameter octave, then apply the exact reach below.
+    from scipy.spatial import cKDTree
+    groups = []
+    octave = np.frexp(h_cell)[1]
+    for level in np.unique(octave):
+        indices = np.flatnonzero(octave == level)
+        groups.append((cKDTree(cen[indices]), indices, h_cell[indices].max()))
     for t in sheet_tris:
         A, B, C = sheet_pts[t[0]], sheet_pts[t[1]], sheet_pts[t[2]]
         n = np.cross(B - A, C - A)
@@ -1976,7 +1968,8 @@ def _carve_cavity_3d(dm, X, cells, sheet_pts, sheet_tris, clearance,
         diam = max(np.linalg.norm(B - A), np.linalg.norm(C - A),
                    np.linalg.norm(C - B))
         centre = (A + B + C) / 3.0
-        cand = cen_query(centre - diam, centre + diam)
+        cand = np.concatenate([indices[tree.query_ball_point(centre, diam + largest)]
+                               for tree, indices, largest in groups])
         if not len(cand):
             continue
         near_c = (np.linalg.norm(cen[cand] - centre, axis=1)
@@ -2598,6 +2591,42 @@ def _outcrop_chain(pts, tris, dom_verts, dom_tris, tol=1e-9):
     return chain
 
 
+def _edge_sector_growth(X, cells, ring, edge, drop, held):
+    """Join dropped wedges while leaving the largest kept sector intact.
+
+    Around the common edge each tetrahedron joins its two opposite vertices.
+    Shared endpoints mean face adjacency. Follow the smaller-sector repair
+    in Fig. 5 of doi:10.1080/19942060.2016.1174888, retaining one sector
+    even when more than two gaps meet. At a wall the exterior already joins
+    the ends of the open fan, so only interior gaps need filling.
+    """
+    from collections import Counter
+
+    opposite = {i: set(cells[i]).difference(edge) for i in ring}
+    degree = Counter(v for pair in opposite.values() for v in pair)
+    ends = {v for v, count in degree.items() if count == 1}
+    remaining = set(ring[~drop[ring]])
+    sectors = []
+    while remaining:
+        sector = [remaining.pop()]
+        for i in sector:
+            adjacent = {j for j in remaining if opposite[i] & opposite[j]}
+            sector.extend(adjacent)
+            remaining -= adjacent
+        if not any(opposite[i] & ends for i in sector):
+            sectors.append(sector)
+
+    if not ends and sectors:
+        # A protected sector must survive. Resolve ties by geometric order
+        # so reordering the gathered tetrahedra cannot change the choice.
+        def priority(sector):
+            vertices = {v for i in sector for v in opposite[i]}
+            return held[sector].any(), len(sector), sorted(tuple(X[v]) for v in vertices)
+
+        sectors.remove(max(sectors, key=priority))
+    return [i for sector in sectors for i in sector]
+
+
 def _closed_shell_3d(dm, X, cells, drop, victim, held_cells, shared_chart,
                      noun, open_vertex=None):
     """The cavity shell over ``drop``, GROWN at pinch edges until manifold.
@@ -2639,32 +2668,38 @@ def _closed_shell_3d(dm, X, cells, drop, victim, held_cells, shared_chart,
     fS, fE = dm.getHeightStratum(1)
     pStart, _pEnd = dm.getChart()
 
-    face_verts = {}
-    face_support = {}
-    for f in range(fS, fE):
-        face_support[f] = [int(c) - cS for c in dm.getSupport(f)]
-        face_verts[f] = [int(p) - vS for p in dm.getTransitiveClosure(f)[0]
-                         if vS <= int(p) < vS + len(X)]
+    # Only the shell requires vertex triples. Keep the millions of interior
+    # faces as a compact adjacency table, with a sentinel for open faces.
+    from underworld3.utilities._plex_topology import closure_points, supports
+    face_support = supports(dm, np.arange(fS, fE))
+    if face_support.shape[1] == 1:
+        face_support = np.pad(face_support, ((0, 0), (0, 1)), constant_values=-1)
+    if face_support.shape[1] != 2:
+        raise RuntimeError("A cavity requires a manifold tetrahedral mesh")
+    face_support[face_support >= 0] -= cS
 
     held = np.zeros(len(cells), dtype=bool)
     if held_cells:
         held[list(held_cells)] = True
 
-    for _round in range(20):
+    # Each successful repair removes at least one previously kept cell.
+    # This bounds growth by the initial kept count and allows a final check.
+    _round = 0
+    while True:
         shell = []
         cap_faces = []
-        for f in range(fS, fE):
-            support = face_support[f]
-            n_in = sum(1 for c in support if drop[c])
-            if n_in == 0:
-                continue
-            if len(support) == 1:
+        removed = np.append(drop, False)
+        boundary = np.flatnonzero(removed[face_support[:, 0]] != removed[face_support[:, 1]])
+        triples = closure_points(dm, boundary + fS, 0) - vS
+        for row, vertices in zip(boundary, triples):
+            f = int(row + fS)
+            verts = vertices.tolist()
+            if face_support[row, 1] < 0:
                 if shared_chart[f - pStart]:
                     raise RuntimeError(
                         f"the {noun}'s cavity touches a partition seam "
                         "after the gather; the region marking under-reached. "
                         "A defect, not a configuration error.")
-                verts = face_verts[f]
                 if open_vertex is not None and all(
                         open_vertex[v] for v in verts):
                     cap_faces.append((f, verts))
@@ -2675,8 +2710,8 @@ def _closed_shell_3d(dm, X, cells, drop, victim, held_cells, shared_chart,
                 # for a caller that reports the numbers (_sheet_wall_refusal)
                 err.wall_face, err.drop, err.rounds = list(verts), drop.copy(), _round
                 raise err
-            if n_in == 1:
-                shell.append((f, face_verts[f]))
+            else:
+                shell.append((f, verts))
         edge_count = Counter()
         for _f, verts in shell + cap_faces:
             a, b, c = sorted(verts)
@@ -2686,11 +2721,16 @@ def _closed_shell_3d(dm, X, cells, drop, victim, held_cells, shared_chart,
         grow = np.zeros(len(cells), dtype=bool)
         if bad:
             for a, b in bad:
-                grow |= (cells == a).any(axis=1) & (cells == b).any(axis=1)
+                star = dm.getTransitiveClosure(vS + a, useCone=False)[0]
+                incident = star[(star >= cS) & (star < _cE)] - cS
+                ring = incident[(cells[incident] == b).any(axis=1)]
+                added = _edge_sector_growth(X, cells, ring, (a, b), drop, held)
+                grow[added] = True
         else:
             grow |= _enclosed_kept_cells(face_support, drop)
             for v in _pinched_shell_vertices(shell + cap_faces):
-                grow |= (cells == v).any(axis=1)
+                star = dm.getTransitiveClosure(vS + v, useCone=False)[0]
+                grow[star[(star >= cS) & (star < _cE)] - cS] = True
             if not grow.any():
                 break
         if (grow & held).any():
@@ -2698,11 +2738,13 @@ def _closed_shell_3d(dm, X, cells, drop, victim, held_cells, shared_chart,
                 f"closing the {noun}'s cavity shell needs a cell held "
                 "for a surface already embedded; move the object away "
                 "or raise `clearance`.")
+        grow &= ~drop
+        if not grow.any():
+            raise RuntimeError(
+                f"closing the {noun}'s cavity made no progress after {_round} "
+                f"growth rounds ({len(bad)} non-manifold edges)")
         drop |= grow
-    else:
-        raise RuntimeError(
-            f"the {noun}'s cavity shell did not close in 20 growth rounds; "
-            "raise `clearance`.")
+        _round += 1
 
     shell_verts = sorted({v for _f, verts in shell for v in verts})
     if victim[shell_verts].any():
@@ -2718,25 +2760,18 @@ def _enclosed_kept_cells(face_support, drop):
     through faces shared with other kept cells; whatever the flood misses is
     wholly enclosed by dropped cells. Returns a cell mask.
     """
-    neighbours = [[] for _ in range(len(drop))]
-    reached = np.zeros(len(drop), dtype=bool)
-    stack = []
-    for support in face_support.values():
-        if len(support) == 1:
-            c = support[0]
-            if not drop[c] and not reached[c]:
-                reached[c] = True
-                stack.append(c)
-        elif not drop[support[0]] and not drop[support[1]]:
-            neighbours[support[0]].append(support[1])
-            neighbours[support[1]].append(support[0])
-    while stack:
-        c = stack.pop()
-        for j in neighbours[c]:
-            if not reached[j]:
-                reached[j] = True
-                stack.append(j)
-    return ~drop & ~reached
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    left, right = face_support.T
+    opened = right < 0
+    joined = ~opened & ~drop[left] & ~drop[right]
+    graph = csr_matrix((np.ones(joined.sum(), dtype=bool), (left[joined], right[joined])),
+                       shape=(len(drop), len(drop)))
+    count, component = connected_components(graph, directed=False)
+    exterior = np.zeros(count, dtype=bool)
+    exterior[component[left[opened]]] = True
+    return ~drop & ~exterior[component]
 
 
 def _pinched_shell_vertices(faces):
@@ -3001,7 +3036,7 @@ def _attach_uninterp_vertex_sf(new, dm, v_old_to_compact, nc_new, nroots,
 
 
 def _rebuild_sewn(dm, drop_cell_ids, victim_ids, made_cells, placed,
-                  shared_rows=()):
+                  shared_rows=(), *, vertex_coords=None):
     """Rebuild the local chart with cells replaced; every rank, collectively.
 
     The uninterpolated-cells + ``DMPlexInterpolate`` pattern (taken from
@@ -3045,7 +3080,7 @@ def _rebuild_sewn(dm, drop_cell_ids, victim_ids, made_cells, placed,
           if vS <= p < vE] for c in range(cS, cE)],
         dtype=np.int64).reshape(cE - cS, nvc)
     kept = cell_verts[keep_cell]
-    nc_new = int(keep_cell.sum()) + len(made_cells)
+    nc_new = len(kept) + len(made_cells)
     nv_new = n_surv + len(placed)
 
     # Orient every made cell to the KEPT cells' handedness before wiring.
@@ -3057,9 +3092,10 @@ def _rebuild_sewn(dm, drop_cell_ids, victim_ids, made_cells, placed,
     # the first Stokes solve on the sewn mesh never converged, while
     # every abs()-based volume gate stayed green). Read the convention off
     # the mesh's own cells, never assume it.
+    # Orient the fill with the same coordinates that will be written.
+    X = _coords(dm)[:nv_old] if vertex_coords is None else vertex_coords
     made_cells = np.asarray(made_cells, dtype=np.int64).reshape(-1, nvc)
     if len(made_cells) and len(kept):
-        X_old = _coords(dm)[:nv_old]
 
         if dim == 3:
             def signed(P):
@@ -3072,10 +3108,10 @@ def _rebuild_sewn(dm, drop_cell_ids, victim_ids, made_cells, placed,
                              - (P[1][1] - P[0][1]) * (P[2][0] - P[0][0]))
             flip = np.array([0, 2, 1])
 
-        ref_sign = np.sign(signed(X_old[kept[0]]))
+        ref_sign = np.sign(signed(X[kept[0]]))
 
         def xyz_of(x):
-            return placed[-int(x) - 1] if x < 0 else X_old[int(x)]
+            return placed[-int(x) - 1] if x < 0 else X[int(x)]
 
         made_cells = made_cells.copy()
         for j, cell in enumerate(made_cells):
@@ -3097,7 +3133,7 @@ def _rebuild_sewn(dm, drop_cell_ids, victim_ids, made_cells, placed,
     for i, cell in enumerate(kept):
         new.setCone(i, [nc_new + int(v_old_to_compact[v]) for v in cell])
     for j, cell in enumerate(made_cells):
-        new.setCone(int(keep_cell.sum()) + j,
+        new.setCone(len(kept) + j,
                     [v_uninterp(v) for v in cell])
     new.symmetrize()
     new.stratify()
@@ -3119,7 +3155,6 @@ def _rebuild_sewn(dm, drop_cell_ids, victim_ids, made_cells, placed,
             "rebuild internal: DMPlexInterpolate moved the cell or "
             "vertex numbering the point-map arithmetic relies on.")
 
-    X = _coords(dm)[:nv_old]
     coords_new = np.vstack([X[keep_vertex], placed]) if len(placed) \
         else X[keep_vertex]
     reconnect._write_coordinates(new, dm.getCoordinateDim(), (vS2, vE2),
@@ -3245,7 +3280,7 @@ def _validity_and_orientation_gates(new, comm):
 
 def place_sheet(dm, points, triangles, label=CUT_LABEL, label_value=1,
                 clearance=0.6, verbose=False, *, setback=0.0, size=None,
-                split_faults_are_interior=False):
+                split_faults_are_interior=False, fixed_wall=False):
     """Embed a triangulated sheet in a 3-D mesh by placing its points.
 
     The 3-D form of :func:`place_along_lines`: the sheet's points become mesh
@@ -3291,6 +3326,10 @@ def place_sheet(dm, points, triangles, label=CUT_LABEL, label_value=1,
         sheet.
     verbose : bool
         Report the counts.
+    fixed_wall : bool, keyword-only
+        Include exterior triangles in the closed fill boundary when a
+        strictly interior sheet lies close to the wall. Preserve their
+        vertices, connectivity and labels. Outcrops are incompatible.
     setback : float, keyword-only
         Stop the sheet this far INSIDE the boundary instead of
         outcropping: the clip runs against the boundary offset inward, so
@@ -3451,9 +3490,7 @@ def place_sheet(dm, points, triangles, label=CUT_LABEL, label_value=1,
             held_cells.add(int(c) - cS)
     held_counts = _interior_face_counts_3d(dm_work)
 
-    from underworld3.utilities.edge_split import cell_diameters
-    h_mean = np.array([float(cell_diameters(dm_work).sum()) if len(cells)
-                       else 0.0, float(len(cells))])
+    h_mean = np.array([float(_h_cell.sum()), float(len(cells))])
     comm.Allreduce(MPI.IN_PLACE, h_mean, op=MPI.SUM)
     h = float(h_mean[0] / h_mean[1])
 
@@ -3470,7 +3507,10 @@ def place_sheet(dm, points, triangles, label=CUT_LABEL, label_value=1,
     fill = None
     if comm.rank == target:
         try:
-            deletable = near = None
+            if fixed_wall and chain is not None:
+                raise ValueError("fixed_wall requires an interior sheet without an outcrop")
+            deletable = None
+            near = on_wall if fixed_wall else None
             dom_region = dom_planes = None
             if chain is not None:
                 chain_edges = np.column_stack([chain[:-1], chain[1:]])
@@ -3486,6 +3526,11 @@ def place_sheet(dm, points, triangles, label=CUT_LABEL, label_value=1,
                     held_cells, h_vertex, on_wall, shared,
                     open_deletable=deletable, open_near=near,
                     extra_victims=extra_victims)
+                if fixed_wall:
+                    # Reuse the exact boundary facets as part of the closed
+                    # shell. No wall vertex is deletable or needs a new label.
+                    shell.extend(cap_faces)
+                    cap_faces = []
                 # The gather's contract, asserted: nothing the surgery
                 # touches is shared. A violation is a marking defect and
                 # must be loud.
@@ -4292,13 +4337,6 @@ def _ladder_assembly_3d(grid, normals, width):
     nu, nv = G.shape[:2]
     N = N / np.linalg.norm(N, axis=2)[..., None]
 
-    sheets = [G + s * (0.5 * width) * N for s in (-1.0, 0.0, 1.0)]
-    pts = np.concatenate([s.reshape(-1, 3) for s in sheets], axis=0)
-    nsheet = nu * nv
-
-    def vid(sheet, i, j):
-        return sheet * nsheet + i * nv + j
-
     # Grid quads -> two triangles, fixed diagonal (i,j)-(i+1,j+1). Winding
     # is set so the triangle is CCW seen from the +normal side, making
     # every prism right-handed and its canonical tets positively oriented
@@ -4315,11 +4353,107 @@ def _ladder_assembly_3d(grid, normals, width):
             for tri in ((a, b, c), (a, c, d)):
                 tris.append(tri[::-1] if flip else tri)
 
+    faces = [[i * nv + j for i, j in tri] for tri in tris]
+    return _extrude_triangles(G.reshape(-1, 3), N.reshape(-1, 3), faces,
+                              width, 2 * (nu + nv - 2))
+
+
+def _triangle_ribbon_data(points, triangles, normals):
+    """Validate indexed points and derive unit normals before extrusion."""
+    G = np.asarray(points, dtype=float)
+    triangles = np.asarray(triangles)
+    if (G.ndim != 2 or G.shape[1] != 3 or not np.isfinite(G).all()
+            or triangles.ndim != 2 or triangles.shape[1] != 3 or not len(triangles)
+            or triangles.dtype.kind not in "iu"
+            or not np.array_equal(np.unique(triangles), np.arange(len(G)))):
+        raise ValueError("expected finite (n, 3) points indexed by (m, 3) triangles")
+    a, b, c = G[triangles].transpose(1, 0, 2)
+    if normals is None:
+        normals = np.zeros_like(G)
+        np.add.at(normals, triangles.ravel(), np.cross(b - a, c - a).repeat(3, axis=0))
+    N = np.asarray(normals, dtype=float)
+    if N.shape != G.shape or not np.isfinite(N).all() or not np.linalg.norm(N, axis=1).all():
+        raise ValueError("expected one finite, nonzero normal per point")
+    return triangles, G, N / np.linalg.norm(N, axis=1, keepdims=True)
+
+
+def _refine_ribbon_sheet(points, faces, normals, width, target):
+    """Bisect shared edges where the predicted ladder cells miss the target."""
+    from underworld3.utilities.tetrahedral_quality import _metrics
+
+    if not 0 < target < 1 or not np.isfinite(width) or width <= 0:
+        raise ValueError("refine_to must be between 0 and 1 and width must be positive")
+
+    original_count = len(faces)
+    parents = np.arange(original_count)
+    # Sorting the three columns follows the ladder's global diagonal rule.
+    # Winding is immaterial for the quality magnitude. The final extrusion
+    # separately checks signed volumes and face pairing.
+    pattern = np.asarray(_prism_tets(range(6), range(6)))
+    for level in range(11):
+        marked = set()
+        for start in range(0, len(faces), 8192):
+            block = faces[start:start + 8192]
+            ids = np.sort(block, axis=1)
+            mid = points[ids]
+            offset = 0.5 * width * normals[ids]
+            bad = np.zeros(len(block), dtype=bool)
+            for lower, upper in ((mid - offset, mid), (mid, mid + offset)):
+                prism = np.concatenate((lower, upper), axis=1)
+                _, q = _metrics(prism[:, pattern].reshape(-1, 4, 3))
+                bad |= q.reshape(-1, 3).min(axis=1) < target
+            edges = np.stack((block[bad], np.roll(block[bad], -1, axis=1)), axis=2)
+            lengths = np.linalg.norm(points[edges[:, :, 0]] - points[edges[:, :, 1]], axis=2)
+            longest = edges[np.arange(len(edges)), lengths.argmax(axis=1)]
+            marked.update(tuple(sorted(pair)) for pair in longest.tolist())
+        if not marked:
+            return points, faces, normals, parents
+        # A very thin or folded sheet can have an unattainable target.
+        # Bound growth and refuse before modifying the background mesh.
+        if level == 10 or len(faces) > 16 * original_count:
+            raise ValueError(f"ribbon refinement did not reach {target} after {level} passes")
+
+        # Split the longest marked edges first on both incident triangles.
+        # Each midpoint lies on its parent edge. Normalising the interpolated
+        # normal keeps the distance between opposite offset nodes at width.
+        ordered = sorted(marked, key=lambda e: (-np.linalg.norm(points[e[1]] - points[e[0]]), e))
+        midpoint = {edge: len(points) + i for i, edge in enumerate(ordered)}
+        points = np.vstack((points, points[ordered].mean(axis=1)))
+        added = normals[ordered].mean(axis=1)
+        magnitude = np.linalg.norm(added, axis=1, keepdims=True)
+        if np.any(magnitude == 0):
+            raise ValueError("opposite ribbon normals at a marked edge")
+        normals = np.vstack((normals, added / magnitude))
+
+        children, ancestry = [], []
+        for face, parent in zip(faces.tolist(), parents):
+            pending = [face]
+            while pending:
+                a, b, c = pending.pop()
+                cuts = []
+                for u, v, opposite in ((a, b, c), (b, c, a), (c, a, b)):
+                    node = midpoint.get((min(u, v), max(u, v)))
+                    if node is not None:
+                        cuts.append((node, u, v, opposite))
+                if cuts:
+                    node, u, v, opposite = min(cuts)
+                    pending.extend(((u, node, opposite), (node, v, opposite)))
+                else:
+                    children.append((a, b, c))
+                    ancestry.append(parent)
+        faces = np.asarray(children, dtype=np.int64)
+        parents = np.asarray(ancestry)
+
+
+def _extrude_triangles(points, normals, faces, width, rim_edges):
+    """Subdivide the prisms on both sides of an oriented triangle mesh."""
+    offset = 0.5 * width * normals
+    pts = np.vstack((points - offset, points, points + offset))
+    n = len(points)
     tets = []
     for layer in (0, 1):
-        for tri in tris:
-            prism = ([vid(layer, i, j) for i, j in tri]
-                     + [vid(layer + 1, i, j) for i, j in tri])
+        for tri in faces:
+            prism = [k * n + v for k in (layer, layer + 1) for v in tri]
             tets.extend(_prism_tets(prism, prism))
     tets = np.asarray(tets, dtype=np.int64)
 
@@ -4346,7 +4480,7 @@ def _ladder_assembly_3d(grid, normals, width):
         for f in ((a, b, c), (a, b, d), (a, c, d), (b, c, d)):
             face_use[tuple(sorted(f))] += 1
     n_boundary = sum(1 for k in face_use.values() if k == 1)
-    expected = 4 * (nu - 1) * (nv - 1) + 8 * ((nu - 1) + (nv - 1))
+    expected = 2 * len(faces) + 4 * rim_edges
     if n_boundary != expected or any(k > 2 for k in face_use.values()):
         raise RuntimeError(
             f"ladder prism subdivision internal: {n_boundary} boundary "
@@ -8709,10 +8843,15 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
 
 
 
+class _PlacementVolumeError(RuntimeError):
+    """The sewn domain failed the volume conservation check."""
+
+
 def place_thin_volume(dm, patches, width, label=ZONE_LABEL, label_value=1,
                       clearance=0.7, size=None, *, assembly="fuse",
                       mesher=None, embed=None, verbose=False,
-                      seams="gather", ligament=None, grading=0.35):
+                      seams="gather", ligament=None, grading=0.35,
+                      triangles=None):
     """Embed a THIN VOLUME of the given width around each patch, junctions free.
 
     The finite-width fault representation: each planar patch is thickened by
@@ -8794,6 +8933,10 @@ def place_thin_volume(dm, patches, width, label=ZONE_LABEL, label_value=1,
         layers and split to tets, no remesh
         (:func:`_ladder_assembly_3d`). Ladder bands must lie inside the
         domain.
+    triangles : integer array, (m, 3), optional
+        For a 3-D ladder with an irregular outline, supply one pair of
+        (n, 3) points and normals and consistently wound triangles. The
+        cavity may reach the fixed wall, but the band must remain interior.
     embed : sequence of array_like, keyword-only, 3-D ``mesher="network"``
         Planar polygons FRAGMENTED INTO the fused band as conforming
         interior surfaces — the mid-surfaces a split walks, at any width
@@ -8850,6 +8993,8 @@ def place_thin_volume(dm, patches, width, label=ZONE_LABEL, label_value=1,
     RuntimeError, ValueError
         Carve/fill refusals, always collective.
     """
+    if triangles is not None and (mesher != "ladder" or dm.getDimension() != 3):
+        raise ValueError("triangles requires a 3-D ladder")
     width = float(width)
     if width <= 0.0:
         raise ValueError("width must be positive")
@@ -8920,8 +9065,17 @@ def place_thin_volume(dm, patches, width, label=ZONE_LABEL, label_value=1,
                 # The extruded band: no CAD, no remesh — the sheet's own
                 # triangulation offset to prisms. Interior bands only
                 # (no domain clip); a protruding ladder fails the carve.
-                asm_pts, asm_tets = _ladder_assembly_3d(
-                    patches[0][0], patches[0][1], width)
+                if triangles is None:
+                    asm_pts, asm_tets = _ladder_assembly_3d(grid, grid_normals, width)
+                else:
+                    triangles, grid, grid_normals = _triangle_ribbon_data(
+                        grid, triangles, grid_normals)
+                    edges = np.vstack([triangles[:, [i, (i + 1) % 3]] for i in range(3)])
+                    _, counts = np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
+                    if counts.max() > 2 or len(np.unique(edges, axis=0)) != len(edges):
+                        raise ValueError("expected consistently oriented manifold triangles")
+                    asm_pts, asm_tets = _extrude_triangles(
+                        grid, grid_normals, triangles.tolist(), width, np.sum(counts == 1))
             elif mesher == "network":
                 # fuse + embedded mid-surfaces (interior assemblies only):
                 # the fault surfaces become conforming faces of the band,
@@ -8962,6 +9116,8 @@ def place_thin_volume(dm, patches, width, label=ZONE_LABEL, label_value=1,
                                                dom_verts, dom_tris)
     outcropping = bool(len(band_idx))
     band_outline = None
+    if outcropping and triangles is not None:
+        raise ValueError("triangulated ribbons must be interior")
     if outcropping:
         _refuse_multiple_bands(skin_tris[band_idx])
         from collections import Counter as _Counter
@@ -9076,7 +9232,8 @@ def place_thin_volume(dm, patches, width, label=ZONE_LABEL, label_value=1,
     fill = shell_vert_ids = None
     if mine:
         try:
-            deletable = near = None
+            deletable = None
+            near = on_wall if triangles is not None else None
             if outcropping:
                 dom_region, dom_planes = _coplanar_regions(dom_verts,
                                                            dom_tris)
@@ -9087,6 +9244,10 @@ def place_thin_volume(dm, patches, width, label=ZONE_LABEL, label_value=1,
                 dm_work, X, cells, skin_xyz_m, skin_tris_m, reach_v, reach_c,
                 held_cells, on_wall, shared, open_deletable=deletable,
                 open_near=near)
+            if triangles is not None:
+                # Close the cavity with the original wall facets near shallow tips.
+                shell.extend(cap_faces)
+                cap_faces = []
             touched = set()
             for c in drop_ids:
                 for q in dm_work.getTransitiveClosure(int(c) + cS)[0]:
@@ -9354,7 +9515,7 @@ def place_thin_volume(dm, patches, width, label=ZONE_LABEL, label_value=1,
     volume_after = np.array([_owned_cell_volume(new)], dtype=float)
     comm.Allreduce(MPI.IN_PLACE, volume_after, op=MPI.SUM)
     if abs(volume_after[0] - volume_before[0]) > 1e-9 * volume_before[0]:
-        raise RuntimeError(
+        raise _PlacementVolumeError(
             f"the placement changed the domain volume: "
             f"{volume_before[0]:.12f} -> {volume_after[0]:.12f}")
 
@@ -9471,7 +9632,7 @@ def _extend_grid(grid, rings):
     return G
 
 
-def _label_mid_surface(dm, spine_points, label, value):
+def _label_mid_surface(dm, spine_points, label, value, triangles=None):
     """Label the ladder band's mid-surface faces by coordinate selection.
 
     The ladder's mid-surface is a real vertex sheet, so a fault face is
@@ -9483,21 +9644,24 @@ def _label_mid_surface(dm, spine_points, label, value):
     """
     from collections import Counter
 
-    keep = {tuple(q) for q in
-            np.asarray(spine_points, dtype=float).reshape(-1, 3)
-            .round(9).tolist()}
+    keep = {tuple(q): i for i, q in enumerate(
+        np.asarray(spine_points, dtype=float).reshape(-1, 3).round(9).tolist())}
+    if triangles is not None:
+        expected = {tuple(row) for row in np.sort(triangles, axis=1)}
     X = _coords(dm)
     fS, fE = dm.getHeightStratum(1)
     vS, vE = dm.getDepthStratum(0)
     sel = {}
+    source_ids = [keep.get(tuple(x)) for x in X.round(9)]
     for f in range(fS, fE):
         if dm.getSupportSize(f) != 2:
             continue
         verts = [int(q) - vS for q in dm.getTransitiveClosure(f)[0]
                  if vS <= int(q) < vE]
-        if all(tuple(X[v].round(9)) in keep for v in verts):
+        ids = [source_ids[v] for v in verts]
+        if None not in ids and (triangles is None or tuple(sorted(ids)) in expected):
             sel[f] = tuple(verts)
-    while True:
+    while triangles is None:
         edge_use = Counter()
         for verts in sel.values():
             a, b, c = sorted(verts)
@@ -9519,6 +9683,8 @@ def _label_mid_surface(dm, spine_points, label, value):
     # an empty selection is a hang for the peers.
     comm = dm.getComm().tompi4py()
     n_global = int(comm.allreduce(len(sel)))
+    if triangles is not None and n_global != len(triangles):
+        raise ValueError(f"found {n_global} of {len(triangles)} ribbon faces")
     if n_global == 0:
         raise ValueError(
             f"no {label!r} faces survive on the mid-surface: the inset "
@@ -9531,10 +9697,76 @@ def _label_mid_surface(dm, spine_points, label, value):
     return n_global
 
 
+def _ribbon_pitch(points, triangles):
+    """Median shortest triangle edge, so diagonals do not set grid spacing."""
+    a, b, c = points[triangles].transpose(1, 0, 2)
+    lengths = [np.linalg.norm(edge, axis=1) for edge in (b - a, c - b, a - c)]
+    pitch = float(np.median(np.minimum.reduce(lengths)))
+    if not np.isfinite(pitch) or pitch <= 0:
+        raise ValueError("Ribbon triangles need positive finite spacing")
+    return pitch
+
+
+def ribbon_background(directions, depths, grid_indices, triangles, *, radius, width, cell_size):
+    """Choose spherical background refinement for a gridded fault ribbon.
+
+    Supply unit radial directions, positive depths, integer grid indices (n, 2)
+    and the sheet triangles. Radius, ribbon width and far-field cell size
+    must use the same length unit as depth. Return unit directions and
+    target lengths in those units. Multiply directions by the outer radius
+    for a dimensional mesh. Only sizing samples are thinned.
+
+    The empirical grading uses depth and projected spacing in ribbon widths.
+    Aim for at least two widths between sizing samples. Keep the original
+    grid if thinning would leave no complete triangles.
+    """
+    from scipy.spatial import Delaunay
+
+    directions = np.asarray(directions, dtype=float)
+    depths = np.asarray(depths, dtype=float)
+    ij = np.asarray(grid_indices)
+    faces = np.asarray(triangles)
+    if not np.isfinite([radius, width, cell_size]).all() or min(radius, width, cell_size) <= 0:
+        raise ValueError("Radius, width and cell size must be positive and finite")
+    if (directions.shape != (len(depths), 3) or depths.ndim != 1
+            or ij.shape != (len(depths), 2) or ij.dtype.kind not in "iu"
+            or not np.allclose(np.linalg.norm(directions, axis=1), 1)
+            or not np.isfinite(depths).all() or np.any(depths < 0)):
+        raise ValueError("Expected unit directions, nonnegative depths and integer grid pairs")
+    if (faces.ndim != 2 or faces.shape[1] != 3 or not len(faces)
+            or faces.dtype.kind not in "iu" or faces.min() < 0 or faces.max() >= len(depths)):
+        raise ValueError("Expected valid indexed triangles")
+
+    ratio = radius * _ribbon_pitch(directions, faces) / width
+    step = int(np.ceil(2 / ratio))
+    if step > 1:
+        keep = (ij % step == 0).all(axis=1)
+        grid = ij[keep] // step
+        if len(grid) >= 3 and np.linalg.matrix_rank(grid - grid[0]) == 2:
+            coarse = Delaunay(grid).simplices
+            coarse = coarse[(np.ptp(grid[coarse], axis=1) <= 1).all(axis=1)]
+            if len(coarse):
+                directions, depths, faces = directions[keep], depths[keep], coarse
+                ratio = radius * _ribbon_pitch(directions, faces) / width
+
+    # Add triangle centres at the shallow rim to cover gaps between targets.
+    shallow = depths < 25.6 * width
+    tip = faces[depths[faces].min(axis=1) < 2 * width]
+    centres = directions[tip].mean(axis=1)
+    centres /= np.linalg.norm(centres, axis=1)[:, None]
+    targets = np.vstack((directions[shallow], centres))
+    depth = np.r_[depths[shallow], np.minimum(depths[tip].mean(axis=1), 2 * width)]
+    bands = np.searchsorted(np.array([.9, 1.4, 2, 3.2, 5.2, 9.6, 18]) * width, depth)
+    sizes = np.array([17, 22, 28, 50, 100, 180, 360, 640])[bands] * width / 100
+    sizes *= 2 * max(1, int(ratio))
+    return targets, np.minimum(sizes, min(8 * width, cell_size / 2))
+
+
 def place_fault_ribbon(base_mesh, sheet, width, *, normals=None,
                        label="Fault", label_value=41, band_label="Band",
                        band_value=71, margin_rings=2, mid_level=True,
-                       clearance=0.3, split=True, verbose=False):
+                       clearance=0.3, split=True, verbose=False, triangles=None,
+                       refine_to=None):
     """A split-ready fault ribbon from the fault surface's OWN mesh (#629).
 
     The conceptually simple fault-prep path: the user supplies the fault
@@ -9565,7 +9797,18 @@ def place_fault_ribbon(base_mesh, sheet, width, *, normals=None,
     ----------
     base_mesh : uw.discretisation.Mesh
         The background mesh (3-D simplex). Not modified.
-    sheet : array_like, (nu, nv, 3)
+    triangles : integer array, (m, 3), optional
+        Consistently oriented indices into an (n, 3) sheet. For an interior
+        unsplit weak zone use split=False, mid_level=False, margin_rings=0.
+        The whole band follows the supplied outline. Vertex normals default
+        to area-weighted face normals. Use clearance=0.7 near a wall.
+    refine_to : float, optional
+        For indexed triangles, bisect the longest edges of triangles whose
+        predicted ribbon tetrahedra fall below this scaled Jacobian. Original
+        vertices and piecewise planar geometry are retained. Midpoint normals
+        are interpolated and normalised. An unreachable target raises a
+        ValueError. The surrounding volume is outside this quality test.
+    sheet : array_like, (nu, nv, 3) or (n, 3)
         THE FAULT surface as a structured point grid — curved is fine;
         the sheet (plus its extrapolated margin) must lie inside the
         domain. With ``mid_level=True``, ``nu`` and ``nv`` must be odd
@@ -9594,7 +9837,13 @@ def place_fault_ribbon(base_mesh, sheet, width, *, normals=None,
     mid_level : bool
         Also build the band at 2:1 (UNSPLIT) on the base mesh — the
         bridge level of the composed hierarchy.
-    clearance : float
+    clearance : float or "auto"
+        For indexed triangles, "auto" starts at 0.9 when the median short
+        edge spans less than three widths, otherwise 0.7. On a volume
+        mismatch retry the other clearance and finally 1.1 on the same
+        original mesh. All checks remain active. The successful value and
+        attempted values are returned in info["clearance"] and
+        info["clearance_attempts"]. Numeric values request a single attempt.
         Carve clearance, in local-h units. The default 0.3 is the
         measured production choice: the ``0.6 * width`` floor governs,
         keeping the unstructured fill shell thin (at the default 0.7 the
@@ -9617,7 +9866,9 @@ def place_fault_ribbon(base_mesh, sheet, width, *, normals=None,
         ``n_slit_faces``, ``n_cells``, ``n_mid_cells``, ``spacing``,
         and ``footprint`` — the FAULT-footprint cell mask (band cells
         nearest a USER grid point, not the extrapolated margin): what
-        a painted rheology or ``fac_zone`` key should use.
+        a painted rheology or ``fac_zone`` key should use. With refinement,
+        ``sheet_points``, ``sheet_triangles`` and ``sheet_normals`` describe the
+        refined sheet. ``parent_faces`` maps each child to its input triangle.
 
     Examples
     --------
@@ -9632,40 +9883,71 @@ def place_fault_ribbon(base_mesh, sheet, width, *, normals=None,
     from underworld3 import discretisation
     from underworld3.utilities.fault_split import split_fault
 
+    if refine_to is not None and triangles is None:
+        raise ValueError("refine_to requires indexed triangles")
+    automatic = clearance == "auto"
+    if automatic and triangles is None:
+        raise ValueError("Automatic clearance requires indexed triangles")
+    candidates = (clearance,)
     G = np.asarray(sheet, dtype=float)
-    if G.ndim != 3 or G.shape[2] != 3 or min(G.shape[:2]) < 3:
-        raise ValueError(
-            f"sheet must be an (nu, nv, 3) grid with nu, nv >= 3; got "
-            f"shape {G.shape}")
-    nu, nv = G.shape[:2]
-    if mid_level and (nu % 2 == 0 or nv % 2 == 0):
-        raise ValueError(
-            f"mid_level=True needs ODD grid dimensions so the 2:1 "
-            f"subsample of the band grid exists; got {nu} x {nv}.")
-    m = int(margin_rings)
-    if m < 1:
-        raise ValueError(
-            "margin_rings must be >= 1: the split cannot reach the band "
-            "rim (the tip rule), and the margin comes from extrapolated "
-            "surround — the requested fault is honoured either way.")
-    N = (_grid_normals(G) if normals is None
-         else np.asarray(normals, dtype=float))
-    if N.shape != G.shape:
-        raise ValueError(f"normals must match the sheet shape {G.shape}")
-    # The BAND grid: the fault continued m rings outward; normals extended
-    # by the same tangent continuation, then renormalised.
-    Gb = _extend_grid(G, m)
-    Nb = _extend_grid(N, m)
-    Nb = Nb / np.linalg.norm(Nb, axis=2)[..., None]
-    spacing = float(np.mean([
-        np.linalg.norm(np.diff(G, axis=0), axis=2).mean(),
-        np.linalg.norm(np.diff(G, axis=1), axis=2).mean()]))
+    if triangles is not None:
+        if split or mid_level or margin_rings != 0:
+            raise ValueError("triangles requires split=False, mid_level=False, margin_rings=0")
+        triangles, Gb, Nb = _triangle_ribbon_data(G, triangles, normals)
+        if automatic:
+            dense = _ribbon_pitch(G, triangles) < 3 * width
+            candidates = (0.9, 0.7, 1.1) if dense else (0.7, 0.9, 1.1)
+        if refine_to is not None:
+            Gb, triangles, Nb, parents = _refine_ribbon_sheet(
+                Gb, triangles, Nb, width, refine_to)
+            G = Gb
+        a, b, c = G[triangles].transpose(1, 0, 2)
+        spacing = float(np.linalg.norm(np.vstack((b - a, c - b, a - c)), axis=1).mean())
+    else:
+        if G.ndim != 3 or G.shape[2] != 3 or min(G.shape[:2]) < 3:
+            raise ValueError(
+                f"sheet must be an (nu, nv, 3) grid with nu, nv >= 3; got "
+                f"shape {G.shape}")
+        nu, nv = G.shape[:2]
+        if mid_level and (nu % 2 == 0 or nv % 2 == 0):
+            raise ValueError(
+                f"mid_level=True needs ODD grid dimensions so the 2:1 "
+                f"subsample of the band grid exists; got {nu} x {nv}.")
+        m = int(margin_rings)
+        if m < 1:
+            raise ValueError(
+                "margin_rings must be >= 1: the split cannot reach the band "
+                "rim (the tip rule), and the margin comes from extrapolated "
+                "surround — the requested fault is honoured either way.")
+        N = (_grid_normals(G) if normals is None
+             else np.asarray(normals, dtype=float))
+        if N.shape != G.shape:
+            raise ValueError(f"normals must match the sheet shape {G.shape}")
+        # The BAND grid: the fault continued m rings outward; normals extended
+        # by the same tangent continuation, then renormalised.
+        Gb = _extend_grid(G, m)
+        Nb = _extend_grid(N, m)
+        Nb = Nb / np.linalg.norm(Nb, axis=2)[..., None]
+        spacing = float(np.mean([
+            np.linalg.norm(np.diff(G, axis=0), axis=2).mean(),
+            np.linalg.norm(np.diff(G, axis=1), axis=2).mean()]))
 
-    dm_fine, info_f = place_thin_volume(
-        base_mesh.dm, [(Gb, Nb)], width, label=band_label,
-        label_value=band_value, clearance=clearance, size=spacing,
-        mesher="ladder", verbose=verbose)
-    n_slit = _label_mid_surface(dm_fine, G, label, label_value)
+    for attempt, clearance in enumerate(candidates, start=1):
+        try:
+            dm_fine, info_f = place_thin_volume(
+                base_mesh.dm, [(Gb, Nb)], width, label=band_label,
+                label_value=band_value, clearance=clearance, size=spacing,
+                mesher="ladder", verbose=verbose, triangles=triangles)
+            break
+        except _PlacementVolumeError as error:
+            if attempt == len(candidates):
+                raise _PlacementVolumeError(
+                    f"{error} (attempted clearances {candidates})") from error
+            if verbose:
+                import underworld3 as uw
+                uw.pprint(f"Clearance {clearance} failed volume conservation, "
+                          f"retrying with {candidates[attempt]}")
+    n_slit = _label_mid_surface(dm_fine, G, label, label_value, triangles)
 
     members = {b.name: b.value for b in base_mesh.boundaries}
     members[label] = int(label_value)
@@ -9692,23 +9974,31 @@ def place_fault_ribbon(base_mesh, sheet, width, *, normals=None,
             boundaries=base_mesh.boundaries, verbose=False)
         n_mid = mid.dm.getHeightStratum(0)[1]
 
-    # The FAULT FOOTPRINT mask (the honoured-paint rule): band cells
-    # whose nearest extended-grid node is a USER grid point — what a
-    # volumetric rheology or fac_zone key should use, never the whole
-    # band (the margin is extrapolated surround).
-    nu_b, nv_b = Gb.shape[:2]
-    ii, jj = np.meshgrid(np.arange(nu_b), np.arange(nv_b), indexing="ij")
-    is_user = ((ii >= m) & (ii < nu_b - m)
-               & (jj >= m) & (jj < nv_b - m)).ravel()
-    footprint = _footprint_from_samples(
-        mesh.dm, mesh.cells_labelled(band_label, band_value),
-        Gb.reshape(-1, 3), is_user)
+    if triangles is not None:
+        footprint = mesh.cells_labelled(band_label, band_value)
+    else:
+        # The FAULT FOOTPRINT mask (the honoured-paint rule): band cells
+        # whose nearest extended-grid node is a USER grid point — what a
+        # volumetric rheology or fac_zone key should use, never the whole
+        # band (the margin is extrapolated surround).
+        nu_b, nv_b = Gb.shape[:2]
+        ii, jj = np.meshgrid(np.arange(nu_b), np.arange(nv_b), indexing="ij")
+        is_user = ((ii >= m) & (ii < nu_b - m)
+                   & (jj >= m) & (jj < nv_b - m)).ravel()
+        footprint = _footprint_from_samples(
+            mesh.dm, mesh.cells_labelled(band_label, band_value),
+            Gb.reshape(-1, 3), is_user)
 
     info = {"n_slit_faces": int(n_slit),
             "n_cells": int(mesh.dm.getHeightStratum(0)[1]),
             "n_mid_cells": int(n_mid),
             "spacing": spacing,
+            "clearance": clearance,
+            "clearance_attempts": candidates[:attempt],
             "footprint": footprint}
+    if refine_to is not None:
+        info.update(sheet_points=Gb, sheet_triangles=triangles,
+                    sheet_normals=Nb, parent_faces=parents)
     if verbose:
         import underworld3 as _uw
         _uw.pprint(f"[place_fault_ribbon {label!r}] {info['n_cells']} cells "

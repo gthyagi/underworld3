@@ -99,6 +99,24 @@ Regional meshes defined using longitude/latitude coordinates.
 .. autofunction:: underworld3.meshing.RegionalSphericalBox
 ```
 
+For a tetrahedral shell, use Cartesian samples to control the local edge
+length. The sizes below are in Earth radii. A point on the equator at 0°
+longitude requests 1 km edges, with growth capped at a 100 km target.
+
+```python
+import underworld3 as uw
+
+mesh = uw.meshing.RegionalSphericalBox(
+    SWcorner=[-5, -5], NEcorner=[5, 5], radiusInner=0.9, simplex=True,
+    cellSize=100 / 6371, refinement_points=[[1, 0, 0]],
+    refinement_sizes=1 / 6371, grading=0.3,
+)
+```
+
+A size field guides generation. Measure the resulting edges before using
+`mesh.add_conforming_sheet()`, which needs clearance for the entire region
+it remeshes around the sheet.
+
 ### RegionalGeographicBox
 
 ```{eval-rst}

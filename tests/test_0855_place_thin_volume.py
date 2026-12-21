@@ -843,3 +843,121 @@ def test_seams_ligament_reduces_to_the_gather_path_in_serial():
     assert g[0] == l[0] and g[1] == l[1]
     assert np.array_equal(g[2], l[2])
     assert l[3] == 0
+
+
+def test_irregular_ribbon_near_fixed_wall():
+    """Keep even the all-rim triangle at the tip of an unsplit band."""
+    from underworld3.utilities.place_surface import place_fault_ribbon
+
+    base = uw.meshing.UnstructuredSimplexBox(
+        minCoords=(0., 0., 0.), maxCoords=(1., 1., 1.), cellSize=0.14)
+    points = np.array([[.3, .3, .96], [.5, .3, .96], [.7, .3, .95],
+                       [.3, .5, .96], [.5, .5, .96]])
+    triangles = np.array([[0, 1, 4], [0, 4, 3], [1, 2, 4]])
+    mesh, mid, info = place_fault_ribbon(
+        base, points, .04, triangles=triangles, margin_rings=0, clearance=0.7,
+        mid_level=False, split=False, band_label="WeakZone")
+    assert mid is None and info["n_slit_faces"] == 3
+    assert info["footprint"].sum() == 18
+    np.testing.assert_array_equal(info["footprint"], mesh.cells_labelled("WeakZone", 71))
+
+
+def test_adaptive_ribbon_shared_diagonal():
+    """The two triangles of a square share one new vertex and conserve volume."""
+    from underworld3.utilities.place_surface import place_fault_ribbon, _tet_vertices
+    from underworld3.utilities.tetrahedral_quality import _metrics
+
+    base = uw.meshing.UnstructuredSimplexBox(
+        minCoords=(0., 0., 0.), maxCoords=(1., 1., 1.), cellSize=0.16)
+    points = np.array([[.3, .3, .5], [.7, .3, .5], [.7, .7, .5], [.3, .7, .5]])
+    faces = np.array([[0, 1, 2], [0, 2, 3]])
+    width = 0.0096
+    mesh, _, info = place_fault_ribbon(
+        base, points, width, triangles=faces, margin_rings=0, clearance=0.7,
+        mid_level=False, split=False, refine_to=0.01)
+    x = info["sheet_points"]
+    np.testing.assert_array_equal(x[:4], points)
+    np.testing.assert_allclose(x[4], [.5, .5, .5])
+    np.testing.assert_array_equal(np.bincount(info["parent_faces"]), [2, 2])
+    assert len(x) == 5 and info["n_slit_faces"] == 4
+    assert mesh.dm.getStratumSize("Band_skin", 71) == 24
+    cells = _tet_vertices(mesh.dm)[info["footprint"]]
+    vol, q = _metrics(mesh.X.coords[cells])
+    np.testing.assert_allclose(vol.sum() / 6, 0.4**2 * width, rtol=1e-12)
+    assert q.min() >= 0.01
+
+
+def test_ribbon_background_scaling():
+    """A dense grid can use a coarser background without changing the sheet."""
+    from scipy.spatial import Delaunay
+    from underworld3.utilities.place_surface import ribbon_background
+
+    ij = np.indices((5, 5)).reshape(2, -1).T
+    directions = np.column_stack((ij * 0.011, np.ones(len(ij))))
+    directions /= np.linalg.norm(directions, axis=1)[:, None]
+    faces = Delaunay(ij).simplices
+    depth = np.ones(len(ij))
+    points, sizes = ribbon_background(directions, depth, ij, faces,
+                                      radius=100, width=1, cell_size=10)
+    # Step two gives nine sizing nodes and eight shallow triangle centres.
+    assert len(points) == 17
+    np.testing.assert_allclose(points[:9], directions[(ij % 2 == 0).all(axis=1)])
+    np.testing.assert_allclose(sizes, 0.88)
+    scaled, lengths = ribbon_background(directions, depth * 10, ij, faces,
+                                        radius=1000, width=10, cell_size=100)
+    np.testing.assert_allclose(scaled, points)
+    np.testing.assert_allclose(lengths, 10 * sizes)
+
+
+def test_ribbon_clearance_retry(monkeypatch):
+    """Only a rejected placement may retry, starting from the original mesh."""
+    from underworld3.utilities import place_surface as ps
+
+    base = uw.meshing.UnstructuredSimplexBox(
+        minCoords=(0., 0., 0.), maxCoords=(1., 1., 1.), cellSize=0.14)
+    points = np.array([[.3, .3, .5], [.5, .3, .5], [.5, .5, .5], [.3, .5, .5]])
+    faces = np.array([[0, 1, 2], [0, 2, 3]])
+    calls = []
+    place = ps.place_thin_volume
+
+    def reject_once(dm, *args, **kwargs):
+        assert dm is base.dm
+        calls.append(kwargs["clearance"])
+        if len(calls) == 1:
+            raise ps._PlacementVolumeError("synthetic volume mismatch")
+        return place(dm, *args, **kwargs)
+
+    monkeypatch.setattr(ps, "place_thin_volume", reject_once)
+    mesh, _, info = ps.place_fault_ribbon(
+        base, points, .04, triangles=faces, margin_rings=0, clearance="auto",
+        mid_level=False, split=False)
+    assert calls == [0.7, 0.9]
+    assert info["clearance"] == calls[-1]
+    assert mesh.cells_labelled("Band", 71).sum() == 12
+
+
+@pytest.mark.parametrize("clearance, mismatch, expected", [
+    ("auto", True, [0.9, 0.7, 1.1]),
+    ("auto", False, [0.9]),
+    (0.4, True, [0.4]),
+])
+def test_ribbon_clearance_failure(monkeypatch, clearance, mismatch, expected):
+    """Stop on unrelated errors and keep explicit clearance single-shot."""
+    from underworld3.utilities import place_surface as ps
+
+    base = uw.meshing.UnstructuredSimplexBox(
+        minCoords=(0., 0., 0.), maxCoords=(1., 1., 1.), cellSize=0.2)
+    points = np.array([[.3, .3, .5], [.4, .3, .5], [.4, .4, .5], [.3, .4, .5]])
+    calls = []
+    error = ps._PlacementVolumeError if mismatch else RuntimeError
+
+    def reject(*args, **kwargs):
+        calls.append(kwargs["clearance"])
+        raise error("rejected placement")
+
+    monkeypatch.setattr(ps, "place_thin_volume", reject)
+    with pytest.raises(error, match="rejected placement"):
+        ps.place_fault_ribbon(
+            base, points, .05, triangles=np.array([[0, 1, 2], [0, 2, 3]]),
+            margin_rings=0, clearance=clearance, mid_level=False, split=False)
+    assert calls == expected

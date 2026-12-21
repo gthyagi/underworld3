@@ -10409,8 +10409,110 @@ class Mesh(Stateful, uw_object):
             _hand_on_fault_records(child, self, *earlier)
         return child
 
+    def improve_ribbon_quality(self, label, value=None, *, min_scaled_jacobian=0.01,
+                               steiner=False, verbose=False):
+        """Retriangulate neighbouring ribbon prisms without moving any vertices.
+
+        Parameters
+        ----------
+        label : str
+            Cell label of the unsplit ribbon, e.g. ``"WeakZone"``.
+        value : int, optional
+            Restrict the search to one stratum of the label.
+        min_scaled_jacobian : float
+            Target quality. Each accepted patch has fewer cells below this
+            target and preserves or improves its minimum scaled Jacobian.
+        steiner : bool, optional
+            Offer interior points in substandard tetrahedra. The default
+            uses only existing vertices. Original coordinates, labelled
+            faces and the skin remain fixed in both modes.
+        verbose : bool
+            Report hierarchy construction.
+
+        Returns
+        -------
+        Mesh
+            A child mesh or the original mesh if no subdivision was accepted.
+            Labelled faces and the exterior remain fixed. Cells touching
+            partition seams are skipped. Apply before creating solution fields.
+
+        Notes
+        -----
+        This bounded local search solves a binary face matching problem on
+        each side of the sheet. Adjacent prisms can exchange tetrahedra.
+        It does not guarantee that every cell reaches the target.
+        """
+        from underworld3.utilities.tetrahedral_quality import _improve
+
+        selected = self.cells_labelled(label, value)
+        return _improve(self, min_scaled_jacobian, verbose, smooth=False, ribbon=selected,
+                        steiner=steiner)
+
+    def improve_ribbon_exterior(self, label, value=None, *, min_scaled_jacobian=0.01,
+                                verbose=False):
+        """Repair the surrounding tetrahedra while keeping a labelled ribbon fixed.
+
+        Parameters
+        ----------
+        label : str
+            Cell label of the ribbon to protect, e.g. ``"WeakZone"``.
+        value : int, optional
+            Protect just this stratum of the cell label.
+        min_scaled_jacobian : float
+            Quality target for the surrounding mesh.
+        verbose : bool
+            Report mesh hierarchy construction.
+
+        Returns
+        -------
+        Mesh
+            A child mesh, or the original if no improvement was possible.
+
+        Notes
+        -----
+        Apply after general quality repair and before creating solution
+        fields. The search inserts points near constrained faces, reconnects
+        local cavities, retries insertion and smooths free vertices. Candidate
+        distances scale with face size. Partition seams are protected. This
+        bounded search does not guarantee the target at every resolution.
+        """
+        from underworld3.utilities.tetrahedral_quality import _improve_exterior
+
+        return _improve_exterior(self, label, value, min_scaled_jacobian, verbose)
+
+    def improve_mesh_quality(self, min_scaled_jacobian=0.01, *, smooth=True, verbose=False):
+        """Improve tetrahedra while preserving exterior and interface geometry.
+
+        Parameters
+        ----------
+        min_scaled_jacobian : float
+            Target minimum corner scaled Jacobian for positively oriented
+            tetrahedra. Only replacements entirely above the target are accepted.
+        smooth : bool
+            Smooth free interior vertices before reconnection. Set to False
+            to keep every existing vertex fixed.
+        verbose : bool
+            Report mesh hierarchy construction.
+
+        Returns
+        -------
+        Mesh
+            A child mesh, or this mesh if no improvement was possible.
+            Call before creating solution fields. Existing fields stay on the parent.
+
+        Notes
+        -----
+        Local edge removal and interior point insertion keep labelled surfaces,
+        region boundaries and exterior triangles fixed. Patches touching a
+        partition seam are skipped. This is a best-effort repair, so inspect
+        the resulting quality before solving.
+        """
+        from underworld3.utilities.tetrahedral_quality import _improve
+
+        return _improve(self, min_scaled_jacobian, verbose, smooth)
+
     def add_conforming_sheet(self, points, triangles, name, *,
-                             clearance=0.6, setback=0.0, size=None,
+                             clearance=0.6, setback=0.0, size=None, fixed_wall=False,
                              verbose=False, mg_coarsening_ratio=2.0):
         r"""Add a triangulated sheet that the mesh conforms to (3-D).
 
@@ -10450,6 +10552,10 @@ class Mesh(Stateful, uw_object):
             Becomes a boundary of the returned mesh, so a solver can
             resolve the facets by name and :meth:`cells_supporting`
             marks the fault zone.
+        fixed_wall : bool
+            Allow an interior sheet's cavity to reach the exterior by keeping
+            the existing wall triangles as constraints during the fill.
+            Requires a sheet with no outcrop.
         clearance, setback, size, verbose
             Passed through to :func:`place_sheet`.
         mg_coarsening_ratio : float
@@ -10498,7 +10604,7 @@ class Mesh(Stateful, uw_object):
         cut_dm, info = place_sheet(
             dm, points, triangles, label=name,
             label_value=boundaries[name].value, clearance=clearance,
-            verbose=verbose, setback=setback, size=size,
+            verbose=verbose, setback=setback, size=size, fixed_wall=fixed_wall,
             split_faults_are_interior=tracked is not None)
         earlier = (None if tracked is None
                    else _carried_fault_records(cut_dm, tracked, [name]))
