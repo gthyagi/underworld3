@@ -16,13 +16,24 @@ ARG REVISION
 COPY --from=build /tmp/wheels/ /tmp/wheels/
 # Keep all changes under one prefix so the same layer can be bound over
 # the pinned base SIF on Gadi. Supply the verified Linux wheels in wheels/.
-RUN python3 -m pip install --no-index --no-deps --ignore-installed --prefix=/opt/uw3-mesh /tmp/wheels/underworld3*.whl
+RUN python3 -m pip install --no-index --no-deps --ignore-installed --target=/opt/uw3-mesh/python /tmp/wheels/underworld3*.whl
+# Rocky 8's system C++ library lacks GLIBCXX_3.4.26 for the Gmsh 5 wheel.
+COPY runtime/lib/libstdc++.so.6.0.33 /opt/uw3-mesh/runtime/libstdc++.so.6
+COPY runtime/lib/libgcc_s.so.1 /opt/uw3-mesh/runtime/libgcc_s.so.1
+ENV LD_LIBRARY_PATH=/opt/uw3-mesh/runtime:${LD_LIBRARY_PATH}
 ARG GMSH_VERSION
 COPY wheels/gmsh-${GMSH_VERSION}-*.whl /tmp/wheels/
 ENV PYTHONPATH=/opt/uw3-mesh/python:${PYTHONPATH} UW_NO_USAGE_METRICS=1
 RUN python3 -m pip install --no-index --no-deps --ignore-installed --prefix=/opt/uw3-mesh /tmp/wheels/gmsh-*.whl && \
-    ln -s "$(find /opt/uw3-mesh -name site-packages -type d | head -1 | sed 's|/opt/uw3-mesh/||')" /opt/uw3-mesh/python && \
-    python3 -c "import gmsh; assert gmsh.__version__ == '$GMSH_VERSION' and gmsh.libpath" && \
+    cp "$(find /opt/uw3-mesh -name gmsh.py -path '*/site-packages/gmsh.py' | head -1)" /opt/uw3-mesh/python/ && \
+    python3 -c "import gmsh; print(gmsh.__version__, gmsh.__file__, gmsh.libpath); assert gmsh.__version__ == '$GMSH_VERSION' and gmsh.libpath" && \
     echo "$REVISION $GMSH_VERSION" > /opt/uw3-mesh/revision
+# Match the amr-dev Pint API used when importing UW3 quantities.
+COPY wheels/pint-0.26.1-*.whl /tmp/wheels/
+RUN python3 -m pip install --no-index --no-deps --target=/opt/uw3-mesh/compat /tmp/wheels/pint-*.whl
+ENV PYTHONPATH=/opt/uw3-mesh/compat:${PYTHONPATH}
+RUN OMPI_MCA_pml=ob1 OMPI_MCA_btl=self,tcp OMPI_MCA_mtl=^ofi \
+    OMPI_ALLOW_RUN_AS_ROOT=1 OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1 \
+    python3 -c "import underworld3, h5py, gmsh; from underworld3.cython import petsc_discretisation as native; from petsc4py import PETSc; print(native.__file__, PETSc.IntType, gmsh.libpath); assert native.__file__.startswith('/opt/uw3-mesh/') and h5py.get_config().mpi"
 LABEL org.opencontainers.image.revision=$REVISION
 USER ${NB_USER}

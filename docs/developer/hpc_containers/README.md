@@ -107,7 +107,23 @@ revision=$(git rev-parse HEAD)
 context=$(mktemp -d)
 git archive HEAD src setup.py setup.cfg pyproject.toml README.md LICENSE.md |
     tar -x -C "$context"
-mkdir "$context/wheels"
+mkdir "$context/wheels" "$context/runtime"
+# The Gmsh 5 Linux wheel needs a newer C++ runtime than Rocky 8 provides.
+(
+    set -eo pipefail
+    cd "$context/runtime"
+    for pkg in libstdcxx-14.4.0-h934c35e_8 libgcc-14.4.0-hecc6394_8; do
+        curl -fsSLO "https://conda.anaconda.org/conda-forge/linux-64/$pkg.conda"
+    done
+    shasum -a 256 -c <<'SUMS'
+c72b528b5e2a4ee041d6acd5377926f9c2eed2dc583f1bdbb69f389351d4d22d  libstdcxx-14.4.0-h934c35e_8.conda
+b189a4f7dd003385208989f49a81ffe94b38c3aec91f7c51b1cc9b3cd1025907  libgcc-14.4.0-hecc6394_8.conda
+SUMS
+    for pkg in *.conda; do
+        unzip -p "$pkg" 'pkg-*.tar.zst' | zstd -dc | tar -xf - lib
+    done
+) || exit 1
+python -m pip download --only-binary=:all: --no-deps -d "$context/wheels" pint==0.26.1
 for v in 4.15.2 5.0.0; do
     python -m pip download --only-binary=:all: --no-deps \
         --platform manylinux_2_24_x86_64 -d "$context/wheels" "gmsh==$v"
@@ -119,8 +135,8 @@ done
 
 Use the complete image or bind its entire `/opt/uw3-mesh` directory
 read-only at the same path over a SIF made from the identical base digest.
-For the latter, prepend `/opt/uw3-mesh/python` to the container's
-`PYTHONPATH`. Verify the revision file, Gmsh library and UW3 native
+For the latter, prepend `/opt/uw3-mesh/compat:/opt/uw3-mesh/python` to the container's
+`PYTHONPATH` and `/opt/uw3-mesh/runtime` to `LD_LIBRARY_PATH`. Verify the revision file, Gmsh library and UW3 native
 module paths inside the PBS job before running
 `scripts/sessions/spherical_mesh_only.py`. Keep the host OpenMPI
 injection from the Gadi job template.
