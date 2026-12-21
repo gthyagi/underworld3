@@ -110,6 +110,7 @@ from mpi4py import MPI
 from petsc4py import PETSc
 
 import underworld3 as uw
+from underworld3.meshing._gmsh_transfer import _initialize_gmsh, _configure_cavity
 from underworld3.utilities import reconnect
 from underworld3.utilities.line_cut import (CUT_LABEL, _coords,
                                             _distance_to_lines, _edge_vertices,
@@ -533,7 +534,7 @@ def _gmsh_fill_2d(Xall, ring, chain, holes=(), size_of=None):
         nxt += 1
     n_known = nxt - 1
 
-    gmsh.initialize()
+    _initialize_gmsh(gmsh)
     gmsh.option.setNumber("General.Terminal", 0)
     try:
         gmsh.model.add("cavity2d")
@@ -2820,7 +2821,7 @@ def _gmsh_fill_3d(shell_xyz, shell_tris, sheet_pts, sheet_tris, h, cap=None):
     """
     import gmsh
 
-    gmsh.initialize()
+    _initialize_gmsh(gmsh)
     gmsh.option.setNumber("General.Terminal", 0)
     try:
         gmsh.model.add("uw_sheet_cavity")
@@ -2879,7 +2880,7 @@ def _gmsh_fill_3d(shell_xyz, shell_tris, sheet_pts, sheet_tris, h, cap=None):
 
         gmsh.option.setNumber("Mesh.MeshSizeMin", 0.3 * h)
         gmsh.option.setNumber("Mesh.MeshSizeMax", 1.2 * h)
-        gmsh.option.setNumber("Mesh.Algorithm3D", 1)
+        _configure_cavity(gmsh)
         gmsh.model.mesh.generate(3)
 
         tags, xyz, _ = gmsh.model.mesh.getNodes()
@@ -4523,7 +4524,7 @@ def _occ_assembly_3d(patches, width, size, domain=None, assembly="fuse",
             "are not built yet — the surfaces would need the same clip.")
     import gmsh
 
-    gmsh.initialize()
+    _initialize_gmsh(gmsh)
     gmsh.option.setNumber("General.Terminal", 0)
     try:
         gmsh.model.add("uw_thin_volume_assembly")
@@ -4580,7 +4581,7 @@ def _occ_assembly_3d(patches, width, size, domain=None, assembly="fuse",
 
         gmsh.option.setNumber("Mesh.MeshSizeMin", 0.7 * size)
         gmsh.option.setNumber("Mesh.MeshSizeMax", 1.3 * size)
-        gmsh.option.setNumber("Mesh.Algorithm3D", 1)
+        _configure_cavity(gmsh)
         gmsh.model.mesh.generate(3)
 
         tags, xyz, _ = gmsh.model.mesh.getNodes()
@@ -5613,7 +5614,7 @@ def _gmsh_fill_annulus_3d(shell_xyz, shell_tris, skin_xyz, skin_tris,
     """
     import gmsh
 
-    gmsh.initialize()
+    _initialize_gmsh(gmsh)
     gmsh.option.setNumber("General.Terminal", 0)
     try:
         gmsh.model.add("uw_thin_volume_gap")
@@ -5669,7 +5670,7 @@ def _gmsh_fill_annulus_3d(shell_xyz, shell_tris, skin_xyz, skin_tris,
 
         gmsh.option.setNumber("Mesh.MeshSizeMin", 0.7 * size_in)
         gmsh.option.setNumber("Mesh.MeshSizeMax", 1.3 * size_out)
-        gmsh.option.setNumber("Mesh.Algorithm3D", 1)
+        _configure_cavity(gmsh)
         gmsh.model.mesh.generate(3)
 
         tags, xyz, _ = gmsh.model.mesh.getNodes()
@@ -6024,7 +6025,7 @@ def _ladder_outcrop_assembly_2d(S, R, width, size, domain):
     tris_all = [tris_l]
     area = float(area_l)
     n_off = len(pts_l)
-    gmsh.initialize()
+    _initialize_gmsh(gmsh)
     gmsh.option.setNumber("General.Terminal", 0)
     try:
         for k, t in caps:
@@ -6182,7 +6183,7 @@ def _occ_ladder_assembly_2d(polylines, width, size, assembly="fuse",
                                            size, domain)
     n_along = max(2, int(round(L / size)))
 
-    gmsh.initialize()
+    _initialize_gmsh(gmsh)
     gmsh.option.setNumber("General.Terminal", 0)
     try:
         gmsh.model.add("uw_ladder_band")
@@ -6284,7 +6285,7 @@ def _occ_assembly_2d(polylines, width, size, assembly="fuse", domain=None,
 
     if embed and domain is not None:
         _refuse_network_outcrop_2d(polylines, domain, size)
-    gmsh.initialize()
+    _initialize_gmsh(gmsh)
     gmsh.option.setNumber("General.Terminal", 0)
     try:
         gmsh.model.add("uw_ribbon_assembly")
@@ -7138,7 +7139,7 @@ def _gmsh_fill_plain_3d(shell_xyz, shell_tris, h):
     """
     import gmsh
 
-    gmsh.initialize()
+    _initialize_gmsh(gmsh)
     gmsh.option.setNumber("General.Terminal", 0)
     try:
         gmsh.model.add("uw_removal_fill")
@@ -7153,7 +7154,7 @@ def _gmsh_fill_plain_3d(shell_xyz, shell_tris, h):
         gmsh.model.geo.synchronize()
         gmsh.option.setNumber("Mesh.MeshSizeMin", 0.3 * h)
         gmsh.option.setNumber("Mesh.MeshSizeMax", 1.2 * h)
-        gmsh.option.setNumber("Mesh.Algorithm3D", 1)
+        _configure_cavity(gmsh)
         gmsh.model.mesh.generate(3)
 
         tags, xyz, _ = gmsh.model.mesh.getNodes()

@@ -16,6 +16,7 @@ import math
 
 import underworld3 as uw
 from underworld3.meshing._grading import _set_size_field, _size_samples
+from ._gmsh_transfer import _generation, _configure_volume
 from underworld3.meshing._mesh_files import mesh_file_dir, write_gmsh
 from underworld3.meshing._sphere_surface import _generate_volume_on_convex_spheres
 from underworld3.discretisation import Mesh
@@ -50,6 +51,9 @@ def RegionalSphericalBox(
     refinement_points=None,
     refinement_sizes=None,
     grading=0.3,
+    in_memory=False,
+    gmsh_algorithm=None,
+    gmsh_threads=None,
 ):
     r"""
     Create a regional spherical box mesh (cubed-sphere section).
@@ -109,6 +113,15 @@ def RegionalSphericalBox(
     grading : float, default 0.3
         Growth in target length per unit distance beyond one target edge
         from each sample. The smallest target wins where bands overlap.
+
+    in_memory : bool, optional
+        Transfer linear tetrahedra directly to PETSc without temporary mesh files.
+        Supply no filename. Distribution precedes uniform refinement.
+    gmsh_algorithm : int, optional
+        Override volume meshing with Delaunay (1), HXT (10), or parallel
+        Delaunay (11, Gmsh 5). Leave unset for the generator's usual choice.
+    gmsh_threads : int, optional
+        Number of Gmsh threads on the generating rank.
 
     Returns
     -------
@@ -239,94 +252,99 @@ def RegionalSphericalBox(
     # r1 = radiusInner / np.sqrt(3)
     # r2 = radiusOuter / np.sqrt(3)
 
-    if filename is None:
+    if in_memory and filename is not None:
+        raise ValueError("in_memory=True cannot be combined with filename")
+    if in_memory and not simplex:
+        raise ValueError("in_memory=True requires simplex=True")
+    if in_memory:
+        uw_filename = None
+    elif filename is None:
         if uw.mpi.rank == 0:
             os.makedirs(mesh_file_dir(), exist_ok=True)
         uw_filename = f"{mesh_file_dir()}/uw_cubed_spherical_shell_ro{radiusOuter}_ri{radiusInner}_elts{numElementsDepth}_plex{simplex}.msh"
     else:
         uw_filename = filename
 
-    if uw.mpi.rank == 0:
-        import gmsh
+    with _generation(uw_filename, in_memory) as generated:
+        if uw.mpi.rank == 0:
+            import gmsh
 
-        gmsh.initialize()
-        gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
-        gmsh.option.setNumber("Mesh.Algorithm3D", 4)
-        gmsh.model.add("Cubed Sphere")
+            gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
+            gmsh.option.setNumber("Mesh.Algorithm3D", 4)
+            gmsh.model.add("Cubed Sphere")
 
-        center_point = gmsh.model.geo.addPoint(0.0, 0.0, 0.0, tag=1)
+            center_point = gmsh.model.geo.addPoint(0.0, 0.0, 0.0, tag=1)
 
-        gmsh.model.geo.addPoint(p2[0], p2[1], p2[2], tag=2)
-        gmsh.model.geo.addPoint(p3[0], p3[1], p3[2], tag=3)
-        gmsh.model.geo.addPoint(p4[0], p4[1], p4[2], tag=4)
-        gmsh.model.geo.addPoint(p5[0], p5[1], p5[2], tag=5)
+            gmsh.model.geo.addPoint(p2[0], p2[1], p2[2], tag=2)
+            gmsh.model.geo.addPoint(p3[0], p3[1], p3[2], tag=3)
+            gmsh.model.geo.addPoint(p4[0], p4[1], p4[2], tag=4)
+            gmsh.model.geo.addPoint(p5[0], p5[1], p5[2], tag=5)
 
-        gmsh.model.geo.addCircleArc(3, 1, 2, tag=1)
-        gmsh.model.geo.addCircleArc(2, 1, 5, tag=2)
-        gmsh.model.geo.addCircleArc(5, 1, 4, tag=3)
-        gmsh.model.geo.addCircleArc(4, 1, 3, tag=4)
+            gmsh.model.geo.addCircleArc(3, 1, 2, tag=1)
+            gmsh.model.geo.addCircleArc(2, 1, 5, tag=2)
+            gmsh.model.geo.addCircleArc(5, 1, 4, tag=3)
+            gmsh.model.geo.addCircleArc(4, 1, 3, tag=4)
 
-        gmsh.model.geo.addCurveLoop([1, 2, 3, 4], tag=1)
-        gmsh.model.geo.addSurfaceFilling([1], tag=1, sphereCenterTag=1)
+            gmsh.model.geo.addCurveLoop([1, 2, 3, 4], tag=1)
+            gmsh.model.geo.addSurfaceFilling([1], tag=1, sphereCenterTag=1)
 
-        gmsh.model.geo.addPoint(p6[0], p6[1], p6[2], tag=6)
-        gmsh.model.geo.addPoint(p7[0], p7[1], p7[2], tag=7)
-        gmsh.model.geo.addPoint(p8[0], p8[1], p8[2], tag=8)
-        gmsh.model.geo.addPoint(p9[0], p9[1], p9[2], tag=9)
+            gmsh.model.geo.addPoint(p6[0], p6[1], p6[2], tag=6)
+            gmsh.model.geo.addPoint(p7[0], p7[1], p7[2], tag=7)
+            gmsh.model.geo.addPoint(p8[0], p8[1], p8[2], tag=8)
+            gmsh.model.geo.addPoint(p9[0], p9[1], p9[2], tag=9)
 
-        gmsh.model.geo.addCircleArc(7, 1, 6, tag=5)
-        gmsh.model.geo.addCircleArc(6, 1, 9, tag=6)
-        gmsh.model.geo.addCircleArc(9, 1, 8, tag=7)
-        gmsh.model.geo.addCircleArc(8, 1, 7, tag=8)
+            gmsh.model.geo.addCircleArc(7, 1, 6, tag=5)
+            gmsh.model.geo.addCircleArc(6, 1, 9, tag=6)
+            gmsh.model.geo.addCircleArc(9, 1, 8, tag=7)
+            gmsh.model.geo.addCircleArc(8, 1, 7, tag=8)
 
-        gmsh.model.geo.addCurveLoop([5, 6, 7, 8], tag=2)
-        gmsh.model.geo.addSurfaceFilling([2], tag=2, sphereCenterTag=1)
+            gmsh.model.geo.addCurveLoop([5, 6, 7, 8], tag=2)
+            gmsh.model.geo.addSurfaceFilling([2], tag=2, sphereCenterTag=1)
 
-        gmsh.model.geo.addLine(2, 6, tag=9)
-        gmsh.model.geo.addLine(3, 7, tag=10)
-        gmsh.model.geo.addLine(5, 9, tag=11)
-        gmsh.model.geo.addLine(4, 8, tag=12)
+            gmsh.model.geo.addLine(2, 6, tag=9)
+            gmsh.model.geo.addLine(3, 7, tag=10)
+            gmsh.model.geo.addLine(5, 9, tag=11)
+            gmsh.model.geo.addLine(4, 8, tag=12)
 
-        gmsh.model.geo.addCurveLoop([3, 12, -7, -11], tag=3)
-        gmsh.model.geo.addSurfaceFilling([3], tag=3)
+            gmsh.model.geo.addCurveLoop([3, 12, -7, -11], tag=3)
+            gmsh.model.geo.addSurfaceFilling([3], tag=3)
 
-        gmsh.model.geo.addCurveLoop([10, 5, -9, -1], tag=4)
-        gmsh.model.geo.addSurfaceFilling([4], tag=4)
+            gmsh.model.geo.addCurveLoop([10, 5, -9, -1], tag=4)
+            gmsh.model.geo.addSurfaceFilling([4], tag=4)
 
-        gmsh.model.geo.addCurveLoop([9, 6, -11, -2], tag=5)
-        gmsh.model.geo.addSurfaceFilling([5], tag=5)
+            gmsh.model.geo.addCurveLoop([9, 6, -11, -2], tag=5)
+            gmsh.model.geo.addSurfaceFilling([5], tag=5)
 
-        gmsh.model.geo.addCurveLoop([12, 8, -10, -4], tag=6)
-        gmsh.model.geo.addSurfaceFilling([6], tag=6)
+            gmsh.model.geo.addCurveLoop([12, 8, -10, -4], tag=6)
+            gmsh.model.geo.addSurfaceFilling([6], tag=6)
 
-        gmsh.model.geo.addSurfaceLoop([2, 4, 6, 3, 1, 5], tag=1)
-        gmsh.model.geo.addVolume([1], tag=1)
+            gmsh.model.geo.addSurfaceLoop([2, 4, 6, 3, 1, 5], tag=1)
+            gmsh.model.geo.addVolume([1], tag=1)
 
-        gmsh.model.geo.synchronize()
+            gmsh.model.geo.synchronize()
 
-        gmsh.model.addPhysicalGroup(2, [1], boundaries.Upper.value)
-        gmsh.model.setPhysicalName(2, boundaries.Upper.value, "Upper")
+            gmsh.model.addPhysicalGroup(2, [1], boundaries.Upper.value)
+            gmsh.model.setPhysicalName(2, boundaries.Upper.value, "Upper")
 
-        gmsh.model.addPhysicalGroup(2, [2], boundaries.Lower.value)
-        gmsh.model.setPhysicalName(2, boundaries.Lower.value, "Lower")
+            gmsh.model.addPhysicalGroup(2, [2], boundaries.Lower.value)
+            gmsh.model.setPhysicalName(2, boundaries.Lower.value, "Lower")
 
-        # Side faces: verified correct (surface 3=South, 4=North, 5=East, 6=West)
-        gmsh.model.addPhysicalGroup(2, [4], boundaries.North.value)
-        gmsh.model.setPhysicalName(2, boundaries.North.value, "North")
+            # Side faces: verified correct (surface 3=South, 4=North, 5=East, 6=West)
+            gmsh.model.addPhysicalGroup(2, [4], boundaries.North.value)
+            gmsh.model.setPhysicalName(2, boundaries.North.value, "North")
 
-        gmsh.model.addPhysicalGroup(2, [6], boundaries.West.value)
-        gmsh.model.setPhysicalName(2, boundaries.West.value, "West")
+            gmsh.model.addPhysicalGroup(2, [6], boundaries.West.value)
+            gmsh.model.setPhysicalName(2, boundaries.West.value, "West")
 
-        gmsh.model.addPhysicalGroup(2, [3], boundaries.South.value)
-        gmsh.model.setPhysicalName(2, boundaries.South.value, "South")
+            gmsh.model.addPhysicalGroup(2, [3], boundaries.South.value)
+            gmsh.model.setPhysicalName(2, boundaries.South.value, "South")
 
-        gmsh.model.addPhysicalGroup(2, [5], boundaries.East.value)
-        gmsh.model.setPhysicalName(2, boundaries.East.value, "East")
+            gmsh.model.addPhysicalGroup(2, [5], boundaries.East.value)
+            gmsh.model.setPhysicalName(2, boundaries.East.value, "East")
 
-        gmsh.model.addPhysicalGroup(3, [1], 99999)
-        gmsh.model.setPhysicalName(3, 99999, "Elements")
+            gmsh.model.addPhysicalGroup(3, [1], 99999)
+            gmsh.model.setPhysicalName(3, 99999, "Elements")
 
-        try:
             if graded:
                 _set_size_field(gmsh.model.geo, samples, sizes, cellSize, grading)
             else:
@@ -344,10 +362,9 @@ def RegionalSphericalBox(
                     for _, volume in gmsh.model.get_entities(3):
                         gmsh.model.mesh.set_transfinite_volume(volume)
 
+            _configure_volume(gmsh, gmsh_algorithm, gmsh_threads)
             _generate_volume_on_convex_spheres()
-            write_gmsh(uw_filename)
-        finally:
-            gmsh.finalize()
+
 
     def spherical_mesh_refinement_callback(dm):
         r_o = radiusOuter
@@ -396,7 +413,7 @@ def RegionalSphericalBox(
 
 
     new_mesh = Mesh(
-        uw_filename,
+        generated[0],
         degree=degree,
         qdegree=qdegree,
         useMultipleTags=True,
