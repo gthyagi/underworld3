@@ -157,7 +157,16 @@ def label_geological_objects(dm, *, polylines=None, surfaces=None, volumes=None)
     return {name: len(points) for name, points in groups.items()}
 
 
-def blend_plate_thickness(points, thickness, trench_edges, *, width):
+def blend_plate_thickness(
+    points,
+    thickness,
+    trench_edges,
+    *,
+    width,
+    uncertainty=None,
+    top_depth=None,
+    uncertainty_factor=1.0,
+):
     """Continue incoming plate thickness into slab columns across a trench.
 
     Parameters
@@ -172,7 +181,19 @@ def blend_plate_thickness(points, thickness, trench_edges, *, width):
         Pairs of indices into points defining the trench polyline.
     width : float
         Distance from the trench at which the original slab values resume,
-        in the same length units as points.
+        in the same length units as points. In adaptive mode this is the
+        maximum width. Use the same length unit for all inputs.
+    uncertainty : array (N,), optional
+        Nonnegative local uncertainty scales. Supplying them enables adaptive
+        blending. Zero leaves the sample unchanged. Depth uncertainty may be
+        used as a geometric proxy, not a thickness confidence interval.
+    top_depth : array (N,), optional
+        Depth of the top relative to the common reference surface, positive
+        down. In adaptive mode subtract the local descent from the thickness
+        mismatch to continue the trench base. Defaults to a flat top.
+    uncertainty_factor : float
+        Maximum change in multiples of local uncertainty. This is a modelling
+        choice. The absolute correction is also bounded by width.
 
     Returns
     -------
@@ -204,6 +225,22 @@ def blend_plate_thickness(points, thickness, trench_edges, *, width):
         or edges.max() >= len(x)
     ):
         raise ValueError("Expected valid trench edge indices")
+    if uncertainty is None:
+        if top_depth is not None or uncertainty_factor != 1.0:
+            raise ValueError("Adaptive blending requires uncertainty")
+    else:
+        sigma = np.asarray(uncertainty, dtype=float)
+        depth = (
+            np.zeros_like(h)
+            if top_depth is None
+            else np.asarray(top_depth, dtype=float)
+        )
+        if sigma.shape != h.shape or not np.isfinite(sigma).all() or np.any(sigma < 0):
+            raise ValueError("Expected a finite nonnegative uncertainty per column")
+        if depth.shape != h.shape or not np.isfinite(depth).all():
+            raise ValueError("Expected a finite top depth per column")
+        if not np.isfinite(uncertainty_factor) or uncertainty_factor < 0:
+            raise ValueError("Uncertainty factor must be finite and nonnegative")
     a, b = edges.T
     delta = x[b] - x[a]
     length2 = np.sum(delta**2, axis=1)
@@ -229,5 +266,22 @@ def blend_plate_thickness(points, thickness, trench_edges, *, width):
     incoming = h[a[j]] + fraction[rows] * (h[b[j]] - h[a[j]])
     t = distance[rows] / width
     result = h.copy()
-    result[i] = incoming + t**2 * (3 - 2 * t) * (h[i] - incoming)
+    if uncertainty is None:
+        result[i] = incoming + t**2 * (3 - 2 * t) * (h[i] - incoming)
+        return result
+
+    # Give large contrasts and poorly constrained samples a wider transition.
+    mismatch = incoming - h[i]
+    local_width = 0.5 * (width + np.minimum(width, np.abs(mismatch) + sigma[i]))
+    # Continue the base across the inner third. Taper the correction with
+    # zero end slopes over the outer two thirds, without overshooting either thickness.
+    t = np.clip((3 * distance[rows] / local_width - 1) / 2, 0, 1)
+    trench_depth = depth[a[j]] + fraction[rows] * (depth[b[j]] - depth[a[j]])
+    correction = np.clip(
+        mismatch + trench_depth - depth[i],
+        np.minimum(0, mismatch),
+        np.maximum(0, mismatch),
+    )
+    limit = np.minimum(width, uncertainty_factor * sigma[i])
+    result[i] += np.clip(correction * (1 - t**2 * (3 - 2 * t)), -limit, limit)
     return result

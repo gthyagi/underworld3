@@ -69,3 +69,25 @@ def test_blend_plate_thickness():
 def test_blend_rejects_degenerate_trench():
     with pytest.raises(ValueError, match="positive length"):
         uw.meshing.blend_plate_thickness([[0, 0], [0, 0]], [80, 100], [[0, 1]], width=4)
+
+
+@pytest.mark.tier_b
+def test_adaptive_blend_depth_and_uncertainty():
+    # Width 12, contrast 8, uncertainty 4 gives a full-width taper.
+    # At distance 8 the taper halves the depth-corrected change of 6.
+    x = [[0, 0], [10, 0], [5, 8], [5, 2], [5, 1], [5, 12], [5, 6]]
+    h = [100, 100, 92, 92, 92, 92, 98]
+    result = uw.meshing.blend_plate_thickness(
+        x, h, [[0, 1]], width=12, uncertainty=[0, 0, 4, 1, 0, 8, 4],
+        top_depth=[0, 0, 2, 1, 1, 1, 0],
+    )
+    # The smaller contrast at the last column gives width 9, midpoint at 6.
+    np.testing.assert_allclose(result, [100, 100, 95, 93, 92, 92, 99])
+
+
+@pytest.mark.tier_b
+def test_adaptive_blend_rejects_negative_uncertainty():
+    with pytest.raises(ValueError, match="uncertainty"):
+        uw.meshing.blend_plate_thickness(
+            [[0, 0], [1, 0]], [80, 100], [[0, 1]], width=4, uncertainty=[1, -1]
+        )
