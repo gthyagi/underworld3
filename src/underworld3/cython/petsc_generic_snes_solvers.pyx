@@ -5174,6 +5174,14 @@ class SolverBaseClass(uw_object):
         F_0 = self._reference_residual(gvec)
         F_ref = max(F_x0, F_0)
         target = max(rtol * F_ref, atol)
+        if F_ref == 0.0 and target == 0.0:
+            # An exactly zero initial residual (a body at rest) is converged.
+            # PETSc's absolute test is strict, ||F|| < atol, so a zero target
+            # left it unconverged and the line search then rejected a step of
+            # zero length; the smallest positive target lets it report converged
+            # before any iteration. A residual that is not exactly zero, or a
+            # positive atol, is not touched (test_1407).
+            target = np.finfo(float).tiny
         floor = None
         if not np.isfinite(target):
             # A NaN or infinite residual: PETSc refuses the tolerance (error 63), and
@@ -6430,10 +6438,14 @@ class SolverBaseClass(uw_object):
         Parameters
         ----------
         conds : array-like, float, or sympy.Matrix
-            Boundary condition values representing flux (scalar problems)
-            or traction (vector problems): one value per component, every
-            component set. A natural condition has no free component: give
-            ``0.0`` for no traction on a component; ``None`` is refused.
+            Boundary condition values: the boundary term of the residual,
+            :math:`-F_1\cdot\hat{\mathbf n}` with :math:`\hat{\mathbf n}` the
+            outward normal. For a scalar problem a flux; for a vector problem
+            whose flux is the stress (Stokes, Elasticity), minus the traction,
+            so a pressure :math:`p` on the boundary is :math:`p\hat{\mathbf n}`.
+            One value per component, every component set. A natural condition
+            has no free component: give ``0.0`` for a component with no load;
+            ``None`` is refused.
         boundary : str
             Name of the boundary label (e.g., ``"Top"``, ``"Bottom"``).
             **Case-sensitive**: must match mesh boundary names exactly.
@@ -6448,7 +6460,7 @@ class SolverBaseClass(uw_object):
         >>> # Scalar: specify inward heat flux
         >>> diffusion.add_natural_bc(100.0, "Bottom")
 
-        >>> # Vector: apply traction to boundary
+        >>> # Vector: a pressure on the Right boundary, outward normal +x
         >>> normal = stokes.mesh.CoordinateSystem.unit_e_0
         >>> stokes.add_natural_bc(pressure * normal, "Right")
 
@@ -6662,13 +6674,21 @@ class SolverBaseClass(uw_object):
 
         ### checking if it's an instance - it will need to be reset
         if isinstance(model_or_class, uw.constitutive_models.Constitutive_Model):
+            # A model that cannot read these unknowns (a solid law on a flow
+            # solver) is refused before anything is set on it. Interim: the check
+            # behind it is a per-family override, to be replaced by declarations
+            # of what the unknowns supply and the model reads, compared in one
+            # place (docs/developer/design/KINEMATIC_DECLARATIONS_2026-12.md).
+            model_or_class._refuse_unknowns(self.Unknowns)
             # Only override the constitutive model's order if the solver has
             # an explicit VE order (> 0). Otherwise preserve the model's default.
             # Done first: a model that refuses the order is never assigned.
             if self._order > 0:
                 model_or_class.order = self._order
+            # Bound before it is stored: a model that refuses these unknowns
+            # (a solid law on a flow solver) is then never assigned.
+            model_or_class.Unknowns = self.Unknowns
             self._constitutive_model = model_or_class
-            self._constitutive_model.Unknowns = self.Unknowns
             self._constitutive_model._solver_is_setup = False
             # Establish bidirectional reference so parameter changes can propagate to solver
             self._constitutive_model.Parameters._solver = self
