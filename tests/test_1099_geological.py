@@ -91,3 +91,37 @@ def test_adaptive_blend_rejects_negative_uncertainty():
         uw.meshing.blend_plate_thickness(
             [[0, 0], [1, 0]], [80, 100], [[0, 1]], width=4, uncertainty=[1, -1]
         )
+
+
+@pytest.mark.tier_b
+def test_round_ridge_preserves_vertices_and_inherits_faces():
+    x = np.array([[-1.,0,0],[1.,0,0],[0,-.4,-1],[0,.4,-1],[0,0,1],[0,1,0]])
+    cells = np.array([[0,1,2,3],[0,1,3,5],[0,1,5,4],[0,1,4,2]])
+    def volume6(p,t):
+        v=p[t]
+        return np.linalg.det(v[:,1:]-v[:,:1])
+    faces=np.array([[0,1,2],[1,0,3]])
+    xyz,new,ids,groups=uw.meshing.repair_geological_mesh(
+        x,cells,[1,2,2,2],{"base":faces,"left":faces[:1]},
+        fixed=np.zeros(6,bool),max_shift=.25,creases=[[0,1]],horizon=faces,
+    )
+    np.testing.assert_array_equal(xyz[:6],x)
+    assert len(xyz) == 8 and len(groups["base"]) == 6 and len(groups["left"]) == 3
+    assert np.all(volume6(xyz, new) > 0)
+    np.testing.assert_allclose(volume6(xyz, new).sum(), volume6(x, cells).sum())
+    for f in groups["base"]:
+        support = np.isin(new, f).sum(axis=1) == 3
+        np.testing.assert_array_equal(np.sort(ids[support]), [1, 2])
+    assert np.dot(xyz[6], xyz[7]) < 0
+    assert np.linalg.norm(xyz[6:], axis=1).max() <= 0.25
+
+
+@pytest.mark.tier_b
+def test_no_legal_refinement_preserves_input():
+    x = np.array([[0.0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 0.001]])
+    t = np.array([[0, 1, 2, 3]])
+    with pytest.raises(ValueError, match="No safe local refinement"):
+        uw.meshing.repair_geological_mesh(
+            x, t, [1], {}, fixed=np.ones(4, bool), max_shift=0.1
+        )
+    np.testing.assert_array_equal(t, [[0, 1, 2, 3]])

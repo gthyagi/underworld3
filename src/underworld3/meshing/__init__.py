@@ -81,9 +81,11 @@ from .bounding_surface import (
 from .extrude import extrude_sheet
 
 # Make all functions available at module level for backward compatibility
+from .geological_repair import repair_geological_mesh
 from .geological import blend_plate_thickness, reconstruct_horizons, label_geological_objects
 
 __all__ = [
+    "repair_geological_mesh",
     "blend_plate_thickness",
     "reconstruct_horizons",
     "label_geological_objects",
