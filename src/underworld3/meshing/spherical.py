@@ -49,6 +49,8 @@ def SphericalShell(
     in_memory=False,
     gmsh_algorithm=None,
     gmsh_threads=None,
+    smooth_refinement=True,
+    radial_grading=False,
 ):
     r"""
     Create a 3D spherical shell mesh.
@@ -98,6 +100,12 @@ def SphericalShell(
         Delaunay (11, Gmsh 5). Leave unset for the generator's usual choice.
     gmsh_threads : int, optional
         Number of Gmsh threads on the generating rank.
+    smooth_refinement : bool, default=True
+        Apply condition-number smoothing and scaled Jacobian repair on the
+        finest uniformly refined tetrahedral mesh. Set False to skip both.
+    radial_grading : bool, default=False
+        Bias spacing towards the inner radius of each layer between smoothing
+        and repair. Requires positive refinement and smooth_refinement=True.
 
     Returns
     -------
@@ -164,6 +172,10 @@ def SphericalShell(
     graded = refinement_points is not None or refinement_sizes is not None
     if graded:
         samples, sizes = _size_samples(refinement_points, refinement_sizes, cellSize, grading)
+
+    improve = smooth_refinement and refinement is not None and refinement > 0
+    if radial_grading and not improve:
+        raise ValueError("radial_grading requires a smoothed, refined tetrahedral shell")
 
     class boundaries(Enum):
         Lower = 11
@@ -306,6 +318,15 @@ def SphericalShell(
         refinement_callback=spherical_mesh_refinement_callback,
         verbose=verbose,
     )
+
+    if improve:
+        from ._spherical_quality import _improve_shell
+
+        _improve_shell(
+            new_mesh,
+            {"Lower": radiusInner, "Upper": radiusOuter},
+            radial_grading,
+        )
 
     class boundary_normals(Enum):
         Lower = 11
@@ -568,6 +589,8 @@ def SphericalShellInternalBoundary(
     in_memory=False,
     gmsh_algorithm=None,
     gmsh_threads=None,
+    smooth_refinement=True,
+    radial_grading=False,
 ):
     """
     Generates a spherical shell with an internal boundary using Gmsh. The function creates a 3D mesh of a spherical shell
@@ -613,6 +636,12 @@ def SphericalShellInternalBoundary(
         Delaunay (11, Gmsh 5). Leave unset for the generator's usual choice.
     gmsh_threads : int, optional
         Number of Gmsh threads on the generating rank.
+    smooth_refinement : bool, default=True
+        Apply condition-number smoothing and scaled Jacobian repair on the
+        finest uniformly refined tetrahedral mesh. Set False to skip both.
+    radial_grading : bool, default=False
+        Bias spacing towards the inner radius of each layer between smoothing
+        and repair. Requires positive refinement and smooth_refinement=True.
 
     Returns
     -------
@@ -631,6 +660,10 @@ def SphericalShellInternalBoundary(
     """
 
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
+
+    improve = smooth_refinement and refinement is not None and refinement > 0
+    if radial_grading and not improve:
+        raise ValueError("radial_grading requires a smoothed, refined tetrahedral shell")
 
     class boundaries(Enum):
         Centre = 1
@@ -838,6 +871,15 @@ def SphericalShellInternalBoundary(
         refinement_callback=spherical_mesh_refinement_callback,
         verbose=verbose,
     )
+
+    if improve:
+        from ._spherical_quality import _improve_shell
+
+        _improve_shell(
+            new_mesh,
+            {"Lower": radiusInner, "Upper": radiusOuter, "Internal": radiusInternal},
+            radial_grading,
+        )
 
     class boundary_normals(Enum):
         Lower = new_mesh.CoordinateSystem.unit_e_0
