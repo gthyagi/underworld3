@@ -29,6 +29,21 @@ from mpi4py import MPI
 from underworld3.utilities.dm_labels import label_stratum_indices
 
 
+def _radial_pressure_split(radius, interface_radius, jump, outer_gradient):
+    """Return p_J and the regular force for an outward jump p^+ - p^-.
+
+    Both the circle and sphere use p_J = H(r-R) J. Differentiate the
+    smooth outer extension J before masking: its distributional jump has
+    already cancelled the sheet. Cut-cell integration still needs the
+    unmasked branch on both sides of each mesh chord or facet.
+    """
+    step = sp.Piecewise(
+        (sp.S.One, radius > sp.nsimplify(interface_radius, rational=True)),
+        (sp.S.Zero, True),
+    )
+    return jump * step, -outer_gradient * step
+
+
 class _PressureSplit(NamedTuple):
     pressure_jump: object
     pressure_jump_field: object

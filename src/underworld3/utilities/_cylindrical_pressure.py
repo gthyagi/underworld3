@@ -23,6 +23,8 @@ import underworld3 as uw
 from mpi4py import MPI
 from petsc4py import PETSc
 
+from underworld3.utilities._pressure_split import _radial_pressure_split
+
 
 class _PressureLift(NamedTuple):
     pressure_jump: object
@@ -30,6 +32,7 @@ class _PressureLift(NamedTuple):
     natural_datum: object
     pressure_jump_integral: float
     checks: dict
+    regular_force_expression: object
 
 
 def _p2_shapes(barycentric: np.ndarray) -> np.ndarray:
@@ -42,9 +45,11 @@ def _p2_shapes(barycentric: np.ndarray) -> np.ndarray:
     )
 
 def _profile_values(radius: np.ndarray, interface_radius: float, width: float):
-    """Linear radial lifting and derivative, extended below R for cap integration."""
-    s = (np.asarray(radius) - interface_radius) / width
-    return 1 - s, np.full_like(s, -1 / width)
+    """Unit outer profile and derivative, including the circular cap.
+
+    The diagnostic profile hook retains its radii for independent comparisons.
+    """
+    return np.ones_like(radius, dtype=float), np.zeros_like(radius, dtype=float)
 
 def _extended_regular_force(points, interface_radius, width, wavenumber, amplitude):
     """Smooth outer branch of A*grad(b*cos(n*theta)), including its cap extension."""
@@ -92,7 +97,7 @@ def _load_moments(vertices, interface_radius, width, wavenumber, amplitude, quad
                 * wx
                 * wy
                 * amplitude
-                * (1 - (radius - interface_radius) / width)
+                * _profile_values(radius, interface_radius, width)[0]
                 * np.cos(wavenumber * np.arctan2(point[:, 1], point[:, 0]))
             )
 
@@ -135,7 +140,7 @@ def _load_moments(vertices, interface_radius, width, wavenumber, amplitude, quad
                 lift_integral[selected] += (
                     weight
                     * amplitude
-                    * (1 - (radius - interface_radius) / width)
+                    * _profile_values(radius, interface_radius, width)[0]
                     * np.cos(wavenumber * np.arctan2(point[:, 1], point[:, 0]))
                 )
                 measured_area += weight
@@ -151,7 +156,9 @@ def _create_circular_pressure_lift(
 ):
     """Return exact-circle p_jump, a moment-equivalent DG P2 force, and global checks.
 
-    A linear radial profile avoids introducing a narrow transition layer.
+    Extend the angular jump unchanged in radius, as for a spherical shell.
+    Its nonzero outer trace contributes to the wall load. The DG force
+    represents fitted-cell moments; use regular_force_expression in gaps.
     Local cell connectivity includes ghosts; each DG cell is populated locally,
     then owned-cell diagnostics are summed once across MPI ranks.
 
@@ -222,10 +229,13 @@ def _create_circular_pressure_lift(
         native_force_integral_error=force_error,
     )
     radius, theta = mesh.CoordinateSystem.xR
-    interface_radius, width, amplitude = [sp.nsimplify(value, rational=True) for value in (interface_radius, width, amplitude)]
-    s = (radius - interface_radius) / width
-    lift = sp.Piecewise(
-        (-amplitude * (1 - s) * sp.cos(wavenumber * theta), radius > interface_radius),
-        (0, True),
+    amplitude = sp.nsimplify(amplitude, rational=True)
+    jump = -amplitude * sp.cos(wavenumber * theta)
+    radial = sp.Matrix(list(mesh.CoordinateSystem.unit_e_0))
+    tangent = sp.Matrix([-radial[1], radial[0]])
+    gradient = amplitude * wavenumber * sp.sin(wavenumber * theta) * tangent / radius
+    lift, regular_force = _radial_pressure_split(radius, interface_radius, jump, gradient)
+    return _PressureLift(
+        lift, force_field, -lift * mesh.Gamma, checks["pressure_lift_integral"],
+        checks, regular_force,
     )
-    return _PressureLift(lift, force_field, -lift * mesh.Gamma, checks["pressure_lift_integral"], checks)

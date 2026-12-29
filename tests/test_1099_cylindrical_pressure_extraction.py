@@ -28,18 +28,26 @@ def test_native_pressure_lift_reproduces_positive_prescribed_jump():
         interface_radius=2.0, outer_radius=2.22, wavenumber=2,
         amplitude=-1.0, quadrature_points=8,
     )
-    points = np.array([[2.0 + 1e-7, 0], [1.9, 0], [2.22, 0]])
+    points = np.array([[2.0 + 1e-7, 0], [1.9, 0], [2.22, 0], [0., 2.11]])
     values = uw.function.evaluate(lift.pressure_jump, points).reshape(-1)
-    np.testing.assert_allclose(values, [1 - 1e-7 / 0.22, 0, 0], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(values, [1, 0, 1, -1], rtol=1e-12, atol=1e-12)
+    # For J=cos(2 theta), -grad J = 2 sin(2 theta) e_theta / r.
+    # Compare the gap expression with a Cartesian oracle on both sides.
+    xy = np.array([[1.5, 1.5], [1., 1.], [-1.55, 1.55]])
+    force = np.column_stack([
+        uw.function.evaluate(entry, xy).reshape(-1)
+        for entry in lift.regular_force_expression
+    ])
+    np.testing.assert_allclose(force, [[-2/3, 2/3], [0, 0], [1/1.55, 1/1.55]], atol=1e-12, rtol=1e-12)
     assert lift.checks["internal_chord_count"] > 0
     assert lift.checks["maximum_load_moment_error"] < 1e-11
     assert lift.checks["native_force_integral_error"] < 1e-10
 
 @pytest.mark.tier_b
-def test_profile_has_prescribed_jump_and_vanishes_at_outer_radius():
+def test_outer_extension_preserves_jump_and_has_zero_radial_derivative():
     value, derivative = profile_values(np.array([2.0, 2.3, 2.4]), 2.0, 0.3)
-    np.testing.assert_allclose(value, [1, 0, -1 / 3], atol=1e-14)
-    np.testing.assert_allclose(derivative, -1 / 0.3, atol=1e-14)
+    np.testing.assert_allclose(value, [1, 1, 1], atol=1e-14)
+    np.testing.assert_allclose(derivative, 0., atol=1e-14)
 
 
 @pytest.mark.tier_b
@@ -51,9 +59,7 @@ def test_regular_force_is_positive_gradient_of_extracted_profile():
         displacement = np.eye(2)[component] * 1e-6
         values = []
         for shifted in (points + displacement, points - displacement):
-            radius = np.linalg.norm(shifted, axis=1)
-            profile, _ = profile_values(radius, 2.0, 0.3)
-            values.append(1.7 * profile * np.cos(2 * np.arctan2(shifted[:, 1], shifted[:, 0])))
+            values.append(1.7 * np.cos(2 * np.arctan2(shifted[:, 1], shifted[:, 0])))
         numerical[:, component] = (values[0] - values[1]) / 2e-6
     np.testing.assert_allclose(actual, numerical, rtol=1e-8, atol=1e-8)
 
@@ -68,7 +74,7 @@ def test_triangle_load_against_independent_polar_domain_integration():
             [2.15, 0],
         ]
     )
-    moments, cap_area, chords, _ = load_moments(vertices[None], radius, 0.4, 2, 1.0, 12)
+    moments, cap_area, chords, jump_integral = load_moments(vertices[None], radius, 0.4, 2, 1.0, 12)
     edges = np.column_stack((vertices[1] - vertices[0], vertices[2] - vertices[0]))
     inverse = np.linalg.inv(edges)
     nodes, weights = np.polynomial.legendre.leggauss(24)
@@ -88,14 +94,14 @@ def test_triangle_load_against_independent_polar_domain_integration():
                 point = r * direction
                 xi = inverse @ (point - vertices[0])
                 bary = np.r_[1 - xi.sum(), xi]
-                force = extended_regular_force(point, radius, 0.4, 2, 1.0)
+                force = -2 * np.sin(2 * theta) * np.array([-np.sin(theta), np.cos(theta)]) / r
                 independent += (
                     r * (upper - radius) * alpha * wt * ws * p2_shapes(bary)[:, None] * force
                 )
-                profile, _ = profile_values(r, radius, 0.4)
                 pressure_divergence += (
-                    r * (upper - radius) * alpha * wt * ws * profile * np.cos(2 * theta)
+                    r * (upper - radius) * alpha * wt * ws * np.cos(2 * theta)
                 )
+    np.testing.assert_allclose(jump_integral[0], -pressure_divergence, rtol=1e-9, atol=1e-12)
     np.testing.assert_allclose(moments[0], independent, rtol=1e-9, atol=1e-12)
     np.testing.assert_allclose(cap_area, radius**2 * (alpha - np.sin(2 * alpha) / 2), rtol=1e-10)
     np.testing.assert_array_equal(chords, [1])
@@ -106,9 +112,8 @@ def test_triangle_load_against_independent_polar_domain_integration():
         normal_ds = np.array([-edge[1], edge[0]])  # clockwise triangle
         for t, wt in zip(nodes, weights):
             point = vertices[first] + t * edge
-            profile, _ = profile_values(np.linalg.norm(point), radius, 0.4)
             boundary_flux += (
-                wt * profile * np.cos(2 * np.arctan2(point[1], point[0])) * point[0] * normal_ds[0]
+                wt * np.cos(2 * np.arctan2(point[1], point[0])) * point[0] * normal_ds[0]
             )
     for t, wt in zip(nodes, weights):
         theta = alpha * (2 * t - 1)

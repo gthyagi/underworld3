@@ -9679,7 +9679,9 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         -------
         named tuple
             ``pressure_jump``, ``regular_force`` (DG P2 MeshVariable),
-            ``natural_datum``, ``pressure_jump_integral`` and ``checks``.
+            ``natural_datum``, ``pressure_jump_integral``, ``checks`` and
+            ``regular_force_expression`` for physical gap quadrature.
+            The angular jump is constant along each ray beyond the interface.
             Reconstruct physical pressure as :math:`p=q+p_J`. Assign the
             force and register ``natural_datum`` on the natural outer-wall
             components. This term is :math:`-p_J\Gamma` and does not vanish on

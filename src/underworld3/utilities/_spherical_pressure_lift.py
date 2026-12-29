@@ -23,6 +23,7 @@ from mpi4py import MPI
 import underworld3 as uw
 
 from underworld3.function.expressions import unwrap
+from underworld3.utilities._pressure_split import _radial_pressure_split
 from underworld3.utilities._fitted_regions import _label_fitted_shell_regions
 from underworld3.utilities._physical_spherical_sheet import (
     _owned_spherical_facets, _p2_load_workspace, _add_p2_point_load, _route_spherical_packets,
@@ -190,8 +191,8 @@ def _spherical_pressure_lifting(
         raise ArithmeticError("Spherical lift routing changed cap counts or weights.")
 
     radius = bind(sp.sqrt(sum(coordinate**2 for coordinate in axes)))
-    step = sp.Piecewise((sp.S.One, radius > sp.nsimplify(interface_radius, rational=True)), (sp.S.Zero, True))
-    pressure_jump = bind(jump*step)
+    pressure_jump, regular_force = _radial_pressure_split(radius, interface_radius, jump, gradient)
+    pressure_jump = bind(pressure_jump)
     with ExitStack() as cleanup:
         volume_force, vertices, ids = _p2_load_workspace(stokes.u)
         cleanup.callback(volume_force.destroy)
@@ -231,6 +232,6 @@ def _spherical_pressure_lifting(
                       minimum_barycentric=minimum, physical_lift_integral=integral+outer_gap_integral,
                       volume_order=volume_order, surface_order=surface_order, radial_order=radial_order)
         result = _SphericalPressureLift(pressure_jump, integral, bind(stokes.p.sym[0]+pressure_jump),
-                                        (-gradient*step).applyfunc(bind), volume_force, natural, checks, weakref.ref(stokes))
+                                        regular_force.applyfunc(bind), volume_force, natural, checks, weakref.ref(stokes))
         cleanup.pop_all()
     return result
